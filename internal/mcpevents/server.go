@@ -37,7 +37,7 @@ func Serve(addr, name string, source Source) (*Server, error) {
 		return nil, err
 	}
 	if err := s.Start(); err != nil {
-		_ = s.Close(context.Background())
+		_ = s.Close(context.Background()) //rubocop:disable Lint/ContextConnectivity // convenience API has no caller context
 		return nil, err
 	}
 	return s, nil

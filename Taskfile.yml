@@ -1,0 +1,37 @@
+version: "3"
+
+tasks:
+  fmt:
+    desc: Format Go code
+    cmds:
+      - golangci-lint fmt ./...
+
+  fmt:check:
+    desc: Verify Go formatting
+    cmds:
+      - test -z "$(gofmt -l .)"
+
+  lint:
+    desc: Run Go linters (golangci-lint + rubocop-go)
+    cmds:
+      - golangci-lint run ./...
+      - go run github.com/dgageot/rubocop-go@v1.6.0 .
+
+  test:
+    desc: Run all Go tests with race detector
+    cmds:
+      - go test -race ./...
+
+  build:
+    desc: Build the gh-events binary
+    cmds:
+      - mkdir -p bin
+      - go build -o bin/gh-events .
+
+  check:
+    desc: Run formatting checks, linters, tests, and build
+    cmds:
+      - task: fmt:check
+      - task: lint
+      - task: test
+      - task: build

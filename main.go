@@ -17,6 +17,16 @@ import (
 )
 
 func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	err := run(ctx)
+	stop()
+	if err != nil {
+		slog.Error("gh-events exited with error", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context) error {
 	stdio := flag.Bool("stdio", envBoolOrDefault("GH_EVENTS_STDIO", false), "serve MCP over stdio instead of Streamable HTTP")
 	addr := flag.String("addr", envOrDefault("GH_EVENTS_ADDR", "127.0.0.1:8080"), "HTTP listen address (ignored with -stdio; use 127.0.0.1:0 for an ephemeral port)")
 	pollInterval := flag.Duration("poll-interval", envDurationOrDefault("GH_EVENTS_POLL_INTERVAL", 30*time.Second), "minimum interval between polls of the same PR")
@@ -26,13 +36,9 @@ func main() {
 
 	level, err := parseLogLevel(*logLevel)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "invalid -log-level: %v\n", err)
-		os.Exit(2)
+		return fmt.Errorf("invalid -log-level: %w", err)
 	}
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	poller := monitor.New(ctx, monitor.Config{
 		MinPollInterval: *pollInterval,
@@ -43,21 +49,15 @@ func main() {
 		poller.Start()
 		defer poller.Close()
 		slog.Info("gh-events MCP server running on stdio", "poll_interval", *pollInterval, "request_spacing", *requestSpacing)
-		if err := mcpserver.ServeStdio(ctx, poller, os.Stdin, os.Stdout); err != nil {
-			slog.Error("stdio server error", "error", err)
-			os.Exit(1)
-		}
-		return
+		return mcpserver.ServeStdio(ctx, poller, os.Stdin, os.Stdout)
 	}
 
 	srv, err := mcpserver.Listen(*addr, poller)
 	if err != nil {
-		slog.Error("failed to listen", "error", err)
-		os.Exit(1)
+		return err
 	}
 	if err := srv.Start(); err != nil {
-		slog.Error("failed to start server", "error", err)
-		os.Exit(1)
+		return err
 	}
 	poller.Start()
 
@@ -67,16 +67,17 @@ func main() {
 	case <-ctx.Done():
 		slog.Info("shutting down")
 	case err := <-srv.Errors():
-		slog.Error("server error", "error", err)
+		poller.Close()
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = srv.Close(shutdownCtx)
+		return err
 	}
 
 	poller.Close()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := srv.Close(shutdownCtx); err != nil {
-		slog.Error("shutdown error", "error", err)
-		os.Exit(1)
-	}
+	return srv.Close(shutdownCtx)
 }
 
 func envOrDefault(key, fallback string) string {
