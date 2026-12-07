@@ -1,0 +1,53 @@
+package api
+
+// Snapshot is the state of one pull request as read from the REST API.
+type Snapshot struct {
+	Number         int          `json:"number"`
+	Title          string       `json:"title"`
+	State          string       `json:"state"` // open | closed
+	Draft          bool         `json:"draft"`
+	Merged         bool         `json:"merged"`
+	MergeableState string       `json:"mergeable_state"` // clean | dirty | blocked | unstable | unknown
+	HTMLURL        string       `json:"html_url"`
+	HeadSHA        string       `json:"head_sha"`
+	HeadRef        string       `json:"head_ref"`
+	CIStatus       string       `json:"ci_status"` // queued | in_progress | pending | success | failure | neutral | unknown
+	CISummary      string       `json:"ci_summary,omitempty"`
+	CheckRuns      []CheckRun   `json:"check_runs,omitempty"`
+	Reviews        []Review     `json:"reviews,omitempty"`
+	Comments       []Comment    `json:"comments,omitempty"`
+	Missing        MissingParts `json:"missing,omitzero"`
+}
+
+// MissingParts flags the best-effort parts of a snapshot that could not be
+// fetched. A missing part says nothing about the PR, so it is never compared
+// with a fetched one: doing so would report everything that reappears as new.
+type MissingParts struct {
+	CI       bool `json:"ci,omitempty"`
+	Reviews  bool `json:"reviews,omitempty"`
+	Comments bool `json:"comments,omitempty"`
+}
+
+type Review struct {
+	ID    int64  `json:"id"`
+	User  string `json:"user"`
+	State string `json:"state"` // APPROVED | CHANGES_REQUESTED | COMMENTED
+	Body  string `json:"body"`
+}
+
+type Comment struct {
+	ID   int64  `json:"id"`
+	User string `json:"user"`
+	Path string `json:"path,omitempty"`
+	Body string `json:"body"`
+}
+
+// CheckRun preserves GitHub's check identity and execution status independently
+// of its conclusion, which is unset until the check completes.
+type CheckRun struct {
+	ID         int64  `json:"id"`
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+	HTMLURL    string `json:"html_url"`
+}

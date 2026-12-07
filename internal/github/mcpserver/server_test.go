@@ -1,0 +1,372 @@
+package mcpserver_test
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/rumpl/gh-events/internal/github/api"
+	"github.com/rumpl/gh-events/internal/github/mcpserver"
+	"github.com/rumpl/gh-events/internal/github/monitor"
+	"github.com/rumpl/gh-events/internal/github/pr"
+)
+
+type fakeFetcher struct {
+	mu      sync.Mutex
+	snap    *api.Snapshot
+	calls   atomic.Int32
+	fetched chan struct{}
+	polled  []pr.Key
+}
+
+func newFakeFetcher(initial *api.Snapshot) *fakeFetcher {
+	return &fakeFetcher{
+		snap:    initial,
+		fetched: make(chan struct{}, 64),
+	}
+}
+
+func (f *fakeFetcher) SetSnapshot(s *api.Snapshot) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.snap = s
+}
+
+func (f *fakeFetcher) FetchPR(_ context.Context, key pr.Key, _ *api.ResponseCache) (*api.Snapshot, time.Duration, error) {
+	f.calls.Add(1)
+	f.mu.Lock()
+	copySnap := *f.snap
+	f.polled = append(f.polled, key)
+	f.mu.Unlock()
+	if f.fetched != nil {
+		select {
+		case f.fetched <- struct{}{}:
+		default:
+		}
+	}
+	return &copySnap, 0, nil
+}
+
+func (f *fakeFetcher) waitForFetch(t *testing.T, timeout time.Duration) {
+	t.Helper()
+	select {
+	case <-f.fetched:
+	case <-time.After(timeout):
+		require.Fail(t, "timed out waiting for poller fetch")
+	}
+}
+
+func rpcCall(t *testing.T, ctx context.Context, url string, id int, method string, params any) map[string]any {
+	t.Helper()
+	payload := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  method,
+	}
+	if params != nil {
+		payload["params"] = params
+	}
+	raw, err := json.Marshal(payload)
+	require.NoError(t, err)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	var out map[string]any
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&out))
+	return out
+}
+
+type sseNotification struct {
+	Method string         `json:"method"`
+	Params map[string]any `json:"params"`
+}
+
+func openEventStream(t *testing.T, ctx context.Context, url string, id int, eventName string, args map[string]any) <-chan sseNotification {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  "events/stream",
+		"params": map[string]any{
+			"name":      eventName,
+			"arguments": args,
+		},
+	})
+	require.NoError(t, err)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, "text/event-stream", resp.Header.Get("Content-Type"))
+
+	ch := make(chan sseNotification, 16)
+	go func() {
+		defer close(ch)
+		defer func() { _ = resp.Body.Close() }()
+		scanner := bufio.NewScanner(resp.Body)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if !strings.HasPrefix(line, "data: ") {
+				continue
+			}
+			var n sseNotification
+			if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &n) == nil {
+				ch <- n
+			}
+		}
+	}()
+	return ch
+}
+
+func TestGitHubEventsMCPServerEndToEnd(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	fetcher := newFakeFetcher(&api.Snapshot{
+		Number:   89,
+		Title:    "Update Go deps",
+		State:    "open",
+		Merged:   false,
+		HTMLURL:  "https://github.com/docker/go-chat/pull/89",
+		HeadSHA:  "abc123",
+		CIStatus: "pending",
+		Reviews: []api.Review{
+			{
+				ID:    1,
+				User:  "alice",
+				State: "COMMENTED",
+				Body:  "<details><summary>Summary</summary>Looks good</details>",
+			},
+		},
+	})
+
+	poller := monitor.New(ctx, monitor.Config{
+		RequestSpacing:  20 * time.Millisecond,
+		MinPollInterval: 40 * time.Millisecond,
+		Fetcher:         fetcher,
+	})
+	poller.Start()
+	defer poller.Close()
+
+	srv, err := mcpserver.Listen("", poller)
+	require.NoError(t, err)
+	require.NoError(t, srv.Start())
+	defer func() { _ = srv.Close(ctx) }()
+
+	// 1. initialize
+	initResp := rpcCall(t, ctx, srv.URL(), 1, "initialize", map[string]any{})
+	result := initResp["result"].(map[string]any)
+	assert.Equal(t, "2026-07-28", result["protocolVersion"])
+	caps := result["capabilities"].(map[string]any)
+	exts := caps["extensions"].(map[string]any)
+	assert.Contains(t, exts, "io.modelcontextprotocol/events")
+
+	// 2. events/list
+	eventsResp := rpcCall(t, ctx, srv.URL(), 2, "events/list", nil)
+	eventsList := eventsResp["result"].(map[string]any)["events"].([]any)
+	require.Len(t, eventsList, 4)
+
+	// 3. tools/list & tools/call (github_pr_status)
+	toolsResp := rpcCall(t, ctx, srv.URL(), 3, "tools/list", nil)
+	toolsList := toolsResp["result"].(map[string]any)["tools"].([]any)
+	require.Len(t, toolsList, 1)
+
+	callResp := rpcCall(t, ctx, srv.URL(), 4, "tools/call", map[string]any{
+		"name": "github_pr_status",
+		"arguments": map[string]any{
+			"owner":     "docker",
+			"repo":      "go-chat",
+			"pr_number": 89,
+		},
+	})
+	content := callResp["result"].(map[string]any)["content"].([]any)
+	text := content[0].(map[string]any)["text"].(string)
+	assert.Contains(t, text, `"title":"Update Go deps"`)
+	assert.Contains(t, text, "Looks good")
+	assert.NotContains(t, text, "<details>")
+
+	// Drain the fetch notification from the github_pr_status call above.
+	fetcher.waitForFetch(t, 2*time.Second)
+
+	// 4. Subscribe to BOTH ci_status and state for PR #89 via SSE.
+	args := map[string]any{
+		"owner":     "docker",
+		"repo":      "go-chat",
+		"pr_number": 89,
+	}
+	ciStream := openEventStream(t, ctx, srv.URL(), 5, monitor.EventPRCIStatus, args)
+	stateStream := openEventStream(t, ctx, srv.URL(), 6, monitor.EventPRState, args)
+
+	// Both streams must first send notifications/events/active.
+	assert.Equal(t, "notifications/events/active", (<-ciStream).Method)
+	assert.Equal(t, "notifications/events/active", (<-stateStream).Method)
+
+	// Wait for the baseline poll.
+	fetcher.waitForFetch(t, 2*time.Second)
+
+	// Transition CI to success and merge the PR.
+	fetcher.SetSnapshot(&api.Snapshot{
+		Number:    89,
+		Title:     "Update Go deps",
+		State:     "closed",
+		Merged:    true,
+		HTMLURL:   "https://github.com/docker/go-chat/pull/89",
+		HeadSHA:   "abc123",
+		CIStatus:  "success",
+		CISummary: "all 3 checks passed",
+	})
+
+	var ciEvent, stateEvent sseNotification
+	select {
+	case ciEvent = <-ciStream:
+	case <-time.After(3 * time.Second):
+		require.Fail(t, "timed out waiting for ci_status event")
+	}
+	select {
+	case stateEvent = <-stateStream:
+	case <-time.After(3 * time.Second):
+		require.Fail(t, "timed out waiting for state event")
+	}
+
+	assert.Equal(t, "notifications/events/event", ciEvent.Method)
+	assert.Equal(t, monitor.EventPRCIStatus, ciEvent.Params["name"])
+	assert.Equal(t, "success", ciEvent.Params["data"].(map[string]any)["ci_status"])
+
+	assert.Equal(t, "notifications/events/event", stateEvent.Method)
+	assert.Equal(t, monitor.EventPRState, stateEvent.Params["name"])
+	assert.Equal(t, true, stateEvent.Params["data"].(map[string]any)["merged"])
+}
+
+func TestGitHubEventsMCPServerStdioEndToEnd(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	fetcher := newFakeFetcher(&api.Snapshot{
+		Number:   89,
+		Title:    "Update Go deps",
+		State:    "open",
+		Merged:   false,
+		HTMLURL:  "https://github.com/docker/go-chat/pull/89",
+		HeadSHA:  "abc123",
+		CIStatus: "pending",
+	})
+
+	poller := monitor.New(ctx, monitor.Config{
+		RequestSpacing:  20 * time.Millisecond,
+		MinPollInterval: 40 * time.Millisecond,
+		Fetcher:         fetcher,
+	})
+	poller.Start()
+	defer poller.Close()
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- mcpserver.ServeStdio(ctx, poller, inR, outW)
+		_ = outW.Close()
+	}()
+
+	msgs := make(chan map[string]any, 16)
+	go func() {
+		defer close(msgs)
+		scanner := bufio.NewScanner(outR)
+		for scanner.Scan() {
+			var m map[string]any
+			if json.Unmarshal(scanner.Bytes(), &m) == nil {
+				msgs <- m
+			}
+		}
+	}()
+
+	send := func(msg map[string]any) {
+		raw, err := json.Marshal(msg)
+		require.NoError(t, err)
+		_, err = inW.Write(append(raw, '\n'))
+		require.NoError(t, err)
+	}
+	next := func() map[string]any {
+		t.Helper()
+		select {
+		case m, ok := <-msgs:
+			require.True(t, ok, "stdout closed unexpectedly")
+			return m
+		case <-time.After(3 * time.Second):
+			require.Fail(t, "timed out waiting for stdio message")
+			return nil
+		}
+	}
+
+	// initialize
+	send(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}})
+	initMsg := next()
+	assert.Equal(t, "2026-07-28", initMsg["result"].(map[string]any)["protocolVersion"])
+
+	// subscribe to ci_status
+	send(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "events/stream",
+		"params": map[string]any{
+			"name": monitor.EventPRCIStatus,
+			"arguments": map[string]any{
+				"owner":     "docker",
+				"repo":      "go-chat",
+				"pr_number": 89,
+			},
+		},
+	})
+	active := next()
+	assert.Equal(t, "notifications/events/active", active["method"])
+
+	// wait for baseline poll
+	fetcher.waitForFetch(t, 2*time.Second)
+
+	// transition CI to success
+	fetcher.SetSnapshot(&api.Snapshot{
+		Number:    89,
+		Title:     "Update Go deps",
+		State:     "open",
+		Merged:    false,
+		HTMLURL:   "https://github.com/docker/go-chat/pull/89",
+		HeadSHA:   "abc123",
+		CIStatus:  "success",
+		CISummary: "all 3 checks passed",
+	})
+
+	ev := next()
+	assert.Equal(t, "notifications/events/event", ev["method"])
+	params := ev["params"].(map[string]any)
+	assert.Equal(t, monitor.EventPRCIStatus, params["name"])
+	assert.Equal(t, "success", params["data"].(map[string]any)["ci_status"])
+
+	require.NoError(t, inW.Close())
+	require.NoError(t, <-done)
+}
