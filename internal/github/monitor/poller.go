@@ -18,7 +18,10 @@ import (
 const (
 	EventPRCIStatus      = "github.pr.ci_status"
 	EventPRReviewComment = "github.pr.review_comment"
+	EventPRComment       = "github.pr.comment"
 	EventPRReview        = "github.pr.review"
+	EventPRHeadCommit    = "github.pr.head_commit"
+	EventPRMergeStatus   = "github.pr.merge_status"
 	EventPRState         = "github.pr.state"
 )
 
@@ -43,6 +46,10 @@ func inheritMissing(s, prev *api.Snapshot) {
 	if s.Missing.Comments && !prev.Missing.Comments {
 		s.Missing.Comments = false
 		s.Comments = prev.Comments
+	}
+	if s.Missing.IssueComments && !prev.Missing.IssueComments {
+		s.Missing.IssueComments = false
+		s.IssueComments = prev.IssueComments
 	}
 }
 
@@ -73,21 +80,22 @@ func (s *subscriber) closeCh() {
 }
 
 type watchedPR struct {
-	key            pr.Key
-	cache          *api.ResponseCache
-	lastSnap       *api.Snapshot
-	lastPolled     time.Time
-	subs           map[string]*subscriber
-	requested      bool
-	full           bool
-	done           chan struct{}
-	lastErr        error
-	statusAt       time.Time
-	fullAt         time.Time
-	eventSnap      *api.Snapshot
-	fetchingFull   bool
-	fetching       bool
-	mergedNotified bool
+	key                     pr.Key
+	cache                   *api.ResponseCache
+	lastSnap                *api.Snapshot
+	lastPolled              time.Time
+	subs                    map[string]*subscriber
+	requested               bool
+	full                    bool
+	done                    chan struct{}
+	lastErr                 error
+	statusAt                time.Time
+	fullAt                  time.Time
+	eventSnap               *api.Snapshot
+	lastKnownMergeableState string
+	fetchingFull            bool
+	fetching                bool
+	mergedNotified          bool
 }
 
 type Config struct {
@@ -448,13 +456,6 @@ func (p *Poller) applyPollResult(key pr.Key, prev *api.Snapshot, full bool, snap
 		inheritMissing(snap, prev)
 	}
 
-	// Preserve last known non-unknown mergeable state so transient GitHub
-	// "unknown" recomputations never trigger spurious state-change events.
-	if prev != nil && (snap.MergeableState == "" || snap.MergeableState == "unknown") &&
-		prev.MergeableState != "" && prev.MergeableState != "unknown" {
-		snap.MergeableState = prev.MergeableState
-	}
-
 	if !full && prev != nil {
 		copy := *prev
 		copy.State, copy.Merged, copy.Draft = snap.State, snap.Merged, snap.Draft
@@ -474,6 +475,10 @@ func (p *Poller) applyPollResult(key pr.Key, prev *api.Snapshot, full bool, snap
 
 	prev = w.eventSnap
 	w.eventSnap = snap
+	prevKnownMergeable := w.lastKnownMergeableState
+	if isKnownMergeableState(snap.MergeableState) {
+		w.lastKnownMergeableState = snap.MergeableState
+	}
 	if prev == nil {
 		// Baseline snapshot captured. If the PR is ALREADY merged/closed when subscribed,
 		// emit immediately so "ping me when PR #X is merged" doesn't hang forever.
@@ -493,12 +498,17 @@ func (p *Poller) applyPollResult(key pr.Key, prev *api.Snapshot, full bool, snap
 	}
 
 	// Diff previous vs current snapshot and emit only meaningful PR state transitions:
-	// open/closed, merged, or entering a merge conflict ("dirty") from a known non-dirty state.
+	// open/closed, merged, draft toggled, or entering a merge conflict ("dirty") from a known non-dirty state.
+	// Use the last known non-unknown mergeable state so transient GitHub "unknown"
+	// recomputations never trigger spurious state-change events.
 	conflictIntroduced := snap.MergeableState == "dirty" &&
-		prev.MergeableState != "" &&
-		prev.MergeableState != "unknown" &&
-		prev.MergeableState != "dirty"
+		prevKnownMergeable != "" &&
+		prevKnownMergeable != "dirty"
 	if snap.State != prev.State || snap.Merged != prev.Merged || snap.Draft != prev.Draft || conflictIntroduced {
+		stateMergeable := snap.MergeableState
+		if !isKnownMergeableState(stateMergeable) && prevKnownMergeable != "" {
+			stateMergeable = prevKnownMergeable
+		}
 		p.fanOutLocked(w, EventPRState, map[string]any{
 			"owner":           key.Owner,
 			"repo":            key.Repo,
@@ -507,8 +517,35 @@ func (p *Poller) applyPollResult(key pr.Key, prev *api.Snapshot, full bool, snap
 			"state":           snap.State,
 			"merged":          snap.Merged,
 			"draft":           snap.Draft,
-			"mergeable_state": snap.MergeableState,
+			"mergeable_state": stateMergeable,
 			"title":           snap.Title,
+		})
+	}
+
+	if hasMergeStatus(snap) && hasMergeStatus(prev) &&
+		(snap.MergeableState != prev.MergeableState || !boolPtrEqual(snap.Mergeable, prev.Mergeable)) {
+		p.fanOutLocked(w, EventPRMergeStatus, map[string]any{
+			"owner":                    key.Owner,
+			"repo":                     key.Repo,
+			"pr_number":                key.Number,
+			"pr_url":                   snap.HTMLURL,
+			"head_sha":                 snap.HeadSHA,
+			"mergeable":                boolPtrAny(snap.Mergeable),
+			"previous_mergeable":       boolPtrAny(prev.Mergeable),
+			"mergeable_state":          snap.MergeableState,
+			"previous_mergeable_state": prev.MergeableState,
+		})
+	}
+
+	if snap.HeadSHA != "" && prev.HeadSHA != "" && snap.HeadSHA != prev.HeadSHA {
+		p.fanOutLocked(w, EventPRHeadCommit, map[string]any{
+			"owner":             key.Owner,
+			"repo":              key.Repo,
+			"pr_number":         key.Number,
+			"pr_url":            snap.HTMLURL,
+			"head_sha":          snap.HeadSHA,
+			"previous_head_sha": prev.HeadSHA,
+			"head_ref":          snap.HeadRef,
 		})
 	}
 
@@ -566,7 +603,47 @@ func (p *Poller) applyPollResult(key pr.Key, prev *api.Snapshot, full bool, snap
 			})
 		}
 	}
+
+	prevIssueComments := make(map[int64]bool, len(prev.IssueComments))
+	for _, c := range prev.IssueComments {
+		prevIssueComments[c.ID] = true
+	}
+	for _, c := range snap.IssueComments {
+		if !prevIssueComments[c.ID] && !prev.Missing.IssueComments {
+			p.fanOutLocked(w, EventPRComment, map[string]any{
+				"owner":      key.Owner,
+				"repo":       key.Repo,
+				"pr_number":  key.Number,
+				"pr_url":     snap.HTMLURL,
+				"comment_id": c.ID,
+				"user":       c.User,
+				"body":       c.Body,
+			})
+		}
+	}
 	return notifyMerged, onMerged
+}
+
+func isKnownMergeableState(state string) bool {
+	return state != "" && state != "unknown"
+}
+
+func hasMergeStatus(s *api.Snapshot) bool {
+	return s.MergeableState != "" || s.Mergeable != nil
+}
+
+func boolPtrEqual(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func boolPtrAny(b *bool) any {
+	if b == nil {
+		return nil
+	}
+	return *b
 }
 
 func (p *Poller) fanOutLocked(w *watchedPR, eventName string, data map[string]any) {

@@ -146,20 +146,31 @@ func TestGitHubEventsMCPServerEndToEnd(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
+	mergeable := true
 	fetcher := newFakeFetcher(&api.Snapshot{
-		Number:   89,
-		Title:    "Update Go deps",
-		State:    "open",
-		Merged:   false,
-		HTMLURL:  "https://github.com/docker/go-chat/pull/89",
-		HeadSHA:  "abc123",
-		CIStatus: "pending",
+		Number:         89,
+		Title:          "Update Go deps",
+		State:          "open",
+		Merged:         false,
+		Mergeable:      &mergeable,
+		MergeableState: "clean",
+		HTMLURL:        "https://github.com/docker/go-chat/pull/89",
+		HeadSHA:        "abc123",
+		HeadRef:        "deps/go",
+		CIStatus:       "pending",
 		Reviews: []api.Review{
 			{
 				ID:    1,
 				User:  "alice",
 				State: "COMMENTED",
 				Body:  "<details><summary>Summary</summary>Looks good</details>",
+			},
+		},
+		IssueComments: []api.Comment{
+			{
+				ID:   10,
+				User: "bob",
+				Body: "<details><summary>Context</summary>Initial note</details>",
 			},
 		},
 	})
@@ -188,7 +199,20 @@ func TestGitHubEventsMCPServerEndToEnd(t *testing.T) {
 	// 2. events/list
 	eventsResp := rpcCall(t, ctx, srv.URL(), 2, "events/list", nil)
 	eventsList := eventsResp["result"].(map[string]any)["events"].([]any)
-	require.Len(t, eventsList, 4)
+	require.Len(t, eventsList, 7)
+	advertised := make([]string, 0, len(eventsList))
+	for _, raw := range eventsList {
+		advertised = append(advertised, raw.(map[string]any)["name"].(string))
+	}
+	assert.ElementsMatch(t, []string{
+		monitor.EventPRCIStatus,
+		monitor.EventPRReviewComment,
+		monitor.EventPRComment,
+		monitor.EventPRReview,
+		monitor.EventPRHeadCommit,
+		monitor.EventPRMergeStatus,
+		monitor.EventPRState,
+	}, advertised)
 
 	// 3. tools/list & tools/call (github_pr_status)
 	toolsResp := rpcCall(t, ctx, srv.URL(), 3, "tools/list", nil)
@@ -207,12 +231,13 @@ func TestGitHubEventsMCPServerEndToEnd(t *testing.T) {
 	text := content[0].(map[string]any)["text"].(string)
 	assert.Contains(t, text, `"title":"Update Go deps"`)
 	assert.Contains(t, text, "Looks good")
+	assert.Contains(t, text, "Initial note")
 	assert.NotContains(t, text, "<details>")
 
 	// Drain the fetch notification from the github_pr_status call above.
 	fetcher.waitForFetch(t, 2*time.Second)
 
-	// 4. Subscribe to BOTH ci_status and state for PR #89 via SSE.
+	// 4. Subscribe to existing and newly added events for PR #89 via SSE.
 	args := map[string]any{
 		"owner":     "docker",
 		"repo":      "go-chat",
@@ -220,37 +245,64 @@ func TestGitHubEventsMCPServerEndToEnd(t *testing.T) {
 	}
 	ciStream := openEventStream(t, ctx, srv.URL(), 5, monitor.EventPRCIStatus, args)
 	stateStream := openEventStream(t, ctx, srv.URL(), 6, monitor.EventPRState, args)
+	headStream := openEventStream(t, ctx, srv.URL(), 7, monitor.EventPRHeadCommit, args)
+	commentStream := openEventStream(t, ctx, srv.URL(), 8, monitor.EventPRComment, args)
+	mergeStream := openEventStream(t, ctx, srv.URL(), 9, monitor.EventPRMergeStatus, args)
 
-	// Both streams must first send notifications/events/active.
+	// All streams must first send notifications/events/active.
 	assert.Equal(t, "notifications/events/active", (<-ciStream).Method)
 	assert.Equal(t, "notifications/events/active", (<-stateStream).Method)
+	assert.Equal(t, "notifications/events/active", (<-headStream).Method)
+	assert.Equal(t, "notifications/events/active", (<-commentStream).Method)
+	assert.Equal(t, "notifications/events/active", (<-mergeStream).Method)
 
 	// Wait for the baseline poll.
 	fetcher.waitForFetch(t, 2*time.Second)
 
-	// Transition CI to success and merge the PR.
+	// Push a new head commit, post a general comment, move merge status to behind,
+	// transition CI to success, and merge the PR.
 	fetcher.SetSnapshot(&api.Snapshot{
-		Number:    89,
-		Title:     "Update Go deps",
-		State:     "closed",
-		Merged:    true,
-		HTMLURL:   "https://github.com/docker/go-chat/pull/89",
-		HeadSHA:   "abc123",
-		CIStatus:  "success",
-		CISummary: "all 3 checks passed",
+		Number:         89,
+		Title:          "Update Go deps",
+		State:          "closed",
+		Merged:         true,
+		Mergeable:      &mergeable,
+		MergeableState: "behind",
+		HTMLURL:        "https://github.com/docker/go-chat/pull/89",
+		HeadSHA:        "def456",
+		HeadRef:        "deps/go",
+		CIStatus:       "success",
+		CISummary:      "all 3 checks passed",
+		IssueComments: []api.Comment{
+			{
+				ID:   10,
+				User: "bob",
+				Body: "<details><summary>Context</summary>Initial note</details>",
+			},
+			{
+				ID:   11,
+				User: "carol",
+				Body: "Merged!",
+			},
+		},
 	})
 
-	var ciEvent, stateEvent sseNotification
-	select {
-	case ciEvent = <-ciStream:
-	case <-time.After(3 * time.Second):
-		require.Fail(t, "timed out waiting for ci_status event")
+	awaitEvent := func(ch <-chan sseNotification, label string) sseNotification {
+		t.Helper()
+		select {
+		case ev := <-ch:
+			return ev
+		case <-time.After(3 * time.Second):
+			require.Fail(t, "timed out waiting for "+label+" event")
+			return sseNotification{}
+		}
 	}
-	select {
-	case stateEvent = <-stateStream:
-	case <-time.After(3 * time.Second):
-		require.Fail(t, "timed out waiting for state event")
-	}
+
+	ciEvent := awaitEvent(ciStream, "ci_status")
+	stateEvent := awaitEvent(stateStream, "state")
+	headEvent := awaitEvent(headStream, "head_commit")
+	commentEvent := awaitEvent(commentStream, "comment")
+	mergeEvent := awaitEvent(mergeStream, "merge_status")
 
 	assert.Equal(t, "notifications/events/event", ciEvent.Method)
 	assert.Equal(t, monitor.EventPRCIStatus, ciEvent.Params["name"])
@@ -259,6 +311,28 @@ func TestGitHubEventsMCPServerEndToEnd(t *testing.T) {
 	assert.Equal(t, "notifications/events/event", stateEvent.Method)
 	assert.Equal(t, monitor.EventPRState, stateEvent.Params["name"])
 	assert.Equal(t, true, stateEvent.Params["data"].(map[string]any)["merged"])
+
+	assert.Equal(t, "notifications/events/event", headEvent.Method)
+	assert.Equal(t, monitor.EventPRHeadCommit, headEvent.Params["name"])
+	headData := headEvent.Params["data"].(map[string]any)
+	assert.Equal(t, "def456", headData["head_sha"])
+	assert.Equal(t, "abc123", headData["previous_head_sha"])
+	assert.Equal(t, "deps/go", headData["head_ref"])
+
+	assert.Equal(t, "notifications/events/event", commentEvent.Method)
+	assert.Equal(t, monitor.EventPRComment, commentEvent.Params["name"])
+	commentData := commentEvent.Params["data"].(map[string]any)
+	assert.Equal(t, float64(11), commentData["comment_id"])
+	assert.Equal(t, "carol", commentData["user"])
+	assert.Equal(t, "Merged!", commentData["body"])
+
+	assert.Equal(t, "notifications/events/event", mergeEvent.Method)
+	assert.Equal(t, monitor.EventPRMergeStatus, mergeEvent.Params["name"])
+	mergeData := mergeEvent.Params["data"].(map[string]any)
+	assert.Equal(t, "behind", mergeData["mergeable_state"])
+	assert.Equal(t, "clean", mergeData["previous_mergeable_state"])
+	assert.Equal(t, true, mergeData["mergeable"])
+	assert.Equal(t, true, mergeData["previous_mergeable"])
 }
 
 func TestGitHubEventsMCPServerStdioEndToEnd(t *testing.T) {

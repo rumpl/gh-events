@@ -19,12 +19,18 @@ import (
 // fakeGitHub serves one pull request and answers conditional requests with
 // 304 Not Modified, as api.github.com does.
 type fakeGitHub struct {
-	mu           sync.Mutex
-	checkRuns    []CheckRun
-	comments     int
-	failComments bool
-	requests     []string
-	notModified  int
+	mu                sync.Mutex
+	headSHA           string
+	headRef           string
+	mergeable         *bool
+	mergeableState    string
+	checkRuns         []CheckRun
+	comments          int
+	issueComments     int
+	failComments      bool
+	failIssueComments bool
+	requests          []string
+	notModified       int
 }
 
 func (g *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -32,18 +38,33 @@ func (g *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer g.mu.Unlock()
 	g.requests = append(g.requests, r.URL.RequestURI())
 
+	headSHA := g.headSHA
+	if headSHA == "" {
+		headSHA = "abc123"
+	}
 	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 	var payload any
 	switch {
 	case r.URL.Path == "/repos/docker/sluck/pulls/7":
-		payload = map[string]any{
+		head := map[string]any{
+			"sha": headSHA,
+		}
+		if g.headRef != "" {
+			head["ref"] = g.headRef
+		}
+		prPayload := map[string]any{
 			"number": 7,
 			"state":  "open",
-			"head": map[string]any{
-				"sha": "abc123",
-			},
+			"head":   head,
 		}
-	case strings.HasSuffix(r.URL.Path, "/commits/abc123/check-runs"):
+		if g.mergeable != nil {
+			prPayload["mergeable"] = *g.mergeable
+		}
+		if g.mergeableState != "" {
+			prPayload["mergeable_state"] = g.mergeableState
+		}
+		payload = prPayload
+	case strings.HasSuffix(r.URL.Path, "/commits/"+headSHA+"/check-runs"):
 		payload = map[string]any{
 			"check_runs": pageOf(g.checkRuns, page),
 		}
@@ -58,6 +79,22 @@ func (g *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		for i := range all {
 			all[i] = map[string]any{
 				"id": i + 1,
+			}
+		}
+		payload = pageOf(all, page)
+	case strings.HasSuffix(r.URL.Path, "/issues/7/comments"):
+		if g.failIssueComments {
+			http.Error(w, "boom", http.StatusBadGateway)
+			return
+		}
+		all := make([]map[string]any, g.issueComments)
+		for i := range all {
+			all[i] = map[string]any{
+				"id":   i + 1001,
+				"body": fmt.Sprintf("conversation comment %d", i+1),
+				"user": map[string]any{
+					"login": "alice",
+				},
 			}
 		}
 		payload = pageOf(all, page)
@@ -151,7 +188,7 @@ func TestFetchPRTracksCheckExecutionOnUnchangedPR(t *testing.T) {
 		assert.Equal(t, gh.checkRuns[0].HTMLURL, snap.CheckRuns[0].HTMLURL)
 		assert.Equal(t, "abc123", snap.HeadSHA)
 	}
-	assert.Equal(t, 12, gh.notModified, "PR, reviews and comments are revalidated on each later fetch")
+	assert.Equal(t, 16, gh.notModified, "PR, reviews, review comments and issue comments are revalidated on each later fetch")
 }
 
 func TestFetchPRReadsEveryPageOfReviewComments(t *testing.T) {
@@ -169,19 +206,67 @@ func TestFetchPRReadsEveryPageOfReviewComments(t *testing.T) {
 	assert.Equal(t, MissingParts{}, snap.Missing)
 }
 
-func TestFetchPRFlagsAPartItCannotRead(t *testing.T) {
+func TestFetchPRReadsIssueCommentsAndMergeMetadata(t *testing.T) {
 	t.Parallel()
 
+	mergeable := true
 	gh := &fakeGitHub{
-		comments:     3,
-		failComments: true,
+		headSHA:        "def456",
+		headRef:        "feat/merge-events",
+		mergeable:      &mergeable,
+		mergeableState: "behind",
+		issueComments:  listPageSize + 25,
 	}
 	client := newTestClient(t, gh)
 
 	snap, _, err := client.FetchPR(t.Context(), testPR, nil)
-	require.NoError(t, err, "only the PR itself is required")
-	assert.Equal(t, MissingParts{
-		Comments: true,
-	}, snap.Missing)
-	assert.Empty(t, snap.Comments)
+	require.NoError(t, err)
+	assert.Equal(t, "def456", snap.HeadSHA)
+	assert.Equal(t, "feat/merge-events", snap.HeadRef)
+	require.NotNil(t, snap.Mergeable)
+	assert.True(t, *snap.Mergeable)
+	assert.Equal(t, "behind", snap.MergeableState)
+	require.Len(t, snap.IssueComments, listPageSize+25)
+	assert.Equal(t, int64(1001), snap.IssueComments[0].ID)
+	assert.Equal(t, "alice", snap.IssueComments[0].User)
+	assert.Empty(t, snap.IssueComments[0].Path)
+	assert.Equal(t, "conversation comment 1", snap.IssueComments[0].Body)
+	assert.Equal(t, int64(1000+listPageSize+25), snap.IssueComments[len(snap.IssueComments)-1].ID)
+	assert.Equal(t, MissingParts{}, snap.Missing)
+}
+
+func TestFetchPRFlagsAPartItCannotRead(t *testing.T) {
+	t.Parallel()
+
+	t.Run("review comments", func(t *testing.T) {
+		t.Parallel()
+		gh := &fakeGitHub{
+			comments:     3,
+			failComments: true,
+		}
+		client := newTestClient(t, gh)
+
+		snap, _, err := client.FetchPR(t.Context(), testPR, nil)
+		require.NoError(t, err, "only the PR itself is required")
+		assert.Equal(t, MissingParts{
+			Comments: true,
+		}, snap.Missing)
+		assert.Empty(t, snap.Comments)
+	})
+
+	t.Run("issue comments", func(t *testing.T) {
+		t.Parallel()
+		gh := &fakeGitHub{
+			issueComments:     2,
+			failIssueComments: true,
+		}
+		client := newTestClient(t, gh)
+
+		snap, _, err := client.FetchPR(t.Context(), testPR, nil)
+		require.NoError(t, err, "only the PR itself is required")
+		assert.Equal(t, MissingParts{
+			IssueComments: true,
+		}, snap.Missing)
+		assert.Empty(t, snap.IssueComments)
+	})
 }

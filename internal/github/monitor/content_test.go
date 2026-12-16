@@ -38,7 +38,10 @@ func TestGitHubEventContent(t *testing.T) {
 	}
 	for _, name := range []string{
 		EventPRReviewComment,
+		EventPRComment,
 		EventPRReview,
+		EventPRHeadCommit,
+		EventPRMergeStatus,
 		EventPRCIStatus,
 		EventPRState,
 	} {
@@ -50,7 +53,7 @@ func TestGitHubEventContent(t *testing.T) {
 				"state":     "CHANGES_REQUESTED",
 				"custom":    42,
 			}
-			if strings.Contains(name, "review") {
+			if strings.Contains(name, "review") || name == EventPRComment {
 				raw["body"] = body
 			}
 			sub := &subscriber{
@@ -93,10 +96,17 @@ func TestGitHubEventContent(t *testing.T) {
 				Body: body,
 			},
 		},
+		IssueComments: []api.Comment{
+			{
+				Body: body,
+			},
+		},
 	}
 	normalized, err := ReadableSnapshot(snapshot)
 	require.NoError(t, err)
 	require.Equal(t, clean, normalized.Reviews[0].Body)
 	require.Equal(t, clean, normalized.Comments[0].Body)
+	require.Equal(t, clean, normalized.IssueComments[0].Body)
 	require.Equal(t, body, snapshot.Reviews[0].Body)
+	require.Equal(t, body, snapshot.IssueComments[0].Body)
 }
