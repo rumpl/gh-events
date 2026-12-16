@@ -19,18 +19,19 @@ import (
 // fakeGitHub serves one pull request and answers conditional requests with
 // 304 Not Modified, as api.github.com does.
 type fakeGitHub struct {
-	mu                sync.Mutex
-	headSHA           string
-	headRef           string
-	mergeable         *bool
-	mergeableState    string
-	checkRuns         []CheckRun
-	comments          int
-	issueComments     int
-	failComments      bool
-	failIssueComments bool
-	requests          []string
-	notModified       int
+	mu                    sync.Mutex
+	headSHA               string
+	headRef               string
+	mergeable             *bool
+	mergeableState        string
+	checkRuns             []CheckRun
+	comments              int
+	issueComments         int
+	failComments          bool
+	failIssueComments     bool
+	failIssueCommentsPage int
+	requests              []string
+	notModified           int
 }
 
 func (g *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -83,7 +84,7 @@ func (g *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		payload = pageOf(all, page)
 	case strings.HasSuffix(r.URL.Path, "/issues/7/comments"):
-		if g.failIssueComments {
+		if g.failIssueComments || (g.failIssueCommentsPage > 0 && page == g.failIssueCommentsPage) {
 			http.Error(w, "boom", http.StatusBadGateway)
 			return
 		}
@@ -269,4 +270,40 @@ func TestFetchPRFlagsAPartItCannotRead(t *testing.T) {
 		}, snap.Missing)
 		assert.Empty(t, snap.IssueComments)
 	})
+
+	t.Run("incomplete issue comment pagination is treated as missing", func(t *testing.T) {
+		t.Parallel()
+		gh := &fakeGitHub{
+			issueComments:         1001,
+			failIssueCommentsPage: 11,
+		}
+		client := newTestClient(t, gh)
+
+		snap, _, err := client.FetchPR(t.Context(), testPR, nil)
+		require.NoError(t, err, "only the PR itself is required")
+		assert.Equal(t, MissingParts{
+			IssueComments: true,
+		}, snap.Missing)
+		assert.Empty(t, snap.IssueComments)
+	})
+}
+
+func TestFetchPRIssueCommentPaginationBoundaries(t *testing.T) {
+	t.Parallel()
+
+	for _, count := range []int{999, 1000, 1001} {
+		t.Run(strconv.Itoa(count), func(t *testing.T) {
+			t.Parallel()
+			gh := &fakeGitHub{
+				issueComments: count,
+			}
+			client := newTestClient(t, gh)
+
+			snap, _, err := client.FetchPR(t.Context(), testPR, nil)
+			require.NoError(t, err)
+			require.Len(t, snap.IssueComments, count)
+			assert.Equal(t, int64(1000+count), snap.IssueComments[count-1].ID)
+			assert.Equal(t, MissingParts{}, snap.Missing)
+		})
+	}
 }

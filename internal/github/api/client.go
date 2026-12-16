@@ -21,8 +21,6 @@ import (
 const (
 	// listPageSize is GitHub's maximum page size for list endpoints.
 	listPageSize = 100
-	// maxListPages bounds how much of one list is read per fetch.
-	maxListPages = 10
 )
 
 // ResponseCache remembers the ETag and body of the GitHub responses that make
@@ -175,11 +173,14 @@ func (f *Client) get(ctx context.Context, path string, cache *ResponseCache) (bo
 	return body, retryAfter, nil
 }
 
-// getList reads every page of a list endpoint. decodePage receives each page
-// body and reports how many items it held.
+// getList reads every page of a list endpoint until a short final page is
+// reached. decodePage receives each page body and reports how many items it
+// held. Incomplete reads (errors, context cancellation, or rate-limit backoff
+// before the final page) return an error so the caller marks the part missing
+// instead of treating a truncated list as complete.
 func (f *Client) getList(ctx context.Context, path string, cache *ResponseCache, decodePage func(body []byte) (int, error)) (time.Duration, error) {
 	var retryAfter time.Duration
-	for page := 1; page <= maxListPages; page++ {
+	for page := 1; ; page++ {
 		body, pageRetry, err := f.get(ctx, fmt.Sprintf("%s?per_page=%d&page=%d", path, listPageSize, page), cache)
 		retryAfter = max(retryAfter, pageRetry)
 		if err != nil {
@@ -190,10 +191,12 @@ func (f *Client) getList(ctx context.Context, path string, cache *ResponseCache,
 			return retryAfter, err
 		}
 		if n < listPageSize {
-			break
+			return retryAfter, nil
+		}
+		if retryAfter > 0 {
+			return retryAfter, fmt.Errorf("github API %s rate-limited before page %d", path, page+1)
 		}
 	}
-	return retryAfter, nil
 }
 
 // FetchPR reads the PR, then its check runs, reviews, inline review comments,

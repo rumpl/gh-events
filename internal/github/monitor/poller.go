@@ -462,6 +462,10 @@ func (p *Poller) applyPollResult(key pr.Key, prev *api.Snapshot, full bool, snap
 		snap = &copy
 	}
 	w.lastSnap = snap
+	prevKnownMergeable := w.lastKnownMergeableState
+	if isKnownMergeableState(snap.MergeableState) {
+		w.lastKnownMergeableState = snap.MergeableState
+	}
 	notifyMerged := false
 	var onMerged func(context.Context, pr.Key)
 	if snap.Merged && !w.mergedNotified && p.onPRMerged != nil {
@@ -475,10 +479,6 @@ func (p *Poller) applyPollResult(key pr.Key, prev *api.Snapshot, full bool, snap
 
 	prev = w.eventSnap
 	w.eventSnap = snap
-	prevKnownMergeable := w.lastKnownMergeableState
-	if isKnownMergeableState(snap.MergeableState) {
-		w.lastKnownMergeableState = snap.MergeableState
-	}
 	if prev == nil {
 		// Baseline snapshot captured. If the PR is ALREADY merged/closed when subscribed,
 		// emit immediately so "ping me when PR #X is merged" doesn't hang forever.

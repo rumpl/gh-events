@@ -817,4 +817,83 @@ func TestPollerEmitsMergeStatusTransitions(t *testing.T) {
 			assert.Empty(t, mergeEvents)
 		})
 	})
+
+	t.Run("warm cache clean then unknown baseline then dirty", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			ctx := t.Context()
+			key := pr.Key{
+				Owner:  "docker",
+				Repo:   "sluck",
+				Number: 76,
+			}
+			fetcher := newFakeFetcher(&api.Snapshot{
+				Number:         76,
+				Title:          "Warm cache conflict",
+				State:          "open",
+				HTMLURL:        "https://github.com/docker/sluck/pull/76",
+				HeadSHA:        "abc123",
+				Mergeable:      boolPtr(true),
+				MergeableState: "clean",
+			})
+			poller := monitor.New(ctx, monitor.Config{
+				Fetcher:         fetcher,
+				MinPollInterval: 30 * time.Second,
+				RequestSpacing:  1500 * time.Millisecond,
+			})
+			poller.Start()
+			defer poller.Close()
+
+			// Tool-only fetch records "clean" before any subscription exists.
+			snap, err := poller.FetchNow(ctx, key)
+			require.NoError(t, err)
+			assert.Equal(t, "clean", snap.MergeableState)
+			fetcher.waitForFetch(t)
+			synctest.Wait()
+
+			// Subscribe while GitHub transiently reports "unknown" on the baseline poll.
+			fetcher.SetSnapshot(&api.Snapshot{
+				Number:         76,
+				Title:          "Warm cache conflict",
+				State:          "open",
+				HTMLURL:        "https://github.com/docker/sluck/pull/76",
+				HeadSHA:        "abc123",
+				MergeableState: "unknown",
+			})
+			stateEvents, unsubState := mustSubscribe(t, poller, monitor.EventPRState, key)
+			defer unsubState()
+			mergeEvents, unsubMerge := mustSubscribe(t, poller, monitor.EventPRMergeStatus, key)
+			defer unsubMerge()
+
+			fetcher.waitForFetch(t)
+			synctest.Wait()
+			assert.Empty(t, stateEvents)
+			assert.Empty(t, mergeEvents)
+
+			// Real merge conflict ("dirty") must notify both github.pr.state (using
+			// the remembered "clean" state) and github.pr.merge_status (from raw "unknown").
+			fetcher.SetSnapshot(&api.Snapshot{
+				Number:         76,
+				Title:          "Warm cache conflict",
+				State:          "open",
+				HTMLURL:        "https://github.com/docker/sluck/pull/76",
+				HeadSHA:        "abc123",
+				Mergeable:      boolPtr(false),
+				MergeableState: "dirty",
+			})
+			fetcher.waitForFetch(t)
+			synctest.Wait()
+
+			require.Len(t, stateEvents, 1)
+			stEv := <-stateEvents
+			assert.Equal(t, "dirty", stEv.Data["mergeable_state"])
+
+			require.Len(t, mergeEvents, 1)
+			mEv := <-mergeEvents
+			assert.Equal(t, "unknown", mEv.Data["previous_mergeable_state"])
+			assert.Equal(t, "dirty", mEv.Data["mergeable_state"])
+			assert.Nil(t, mEv.Data["previous_mergeable"])
+			assert.Equal(t, false, mEv.Data["mergeable"])
+		})
+	})
 }
