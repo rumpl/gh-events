@@ -1,6 +1,6 @@
 # gh-events
 
-A standalone [SEP-3415](https://modelcontextprotocol.io/) MCP server (Streamable HTTP and stdio) that watches GitHub pull requests and pushes real-time events when CI checks, reviews, inline review comments, or PR state change.
+A standalone [SEP-3415](https://modelcontextprotocol.io/) MCP server (Streamable HTTP and stdio) that watches GitHub pull requests and pushes real-time events when CI checks, reviews, inline review comments, general conversation comments, head commits, merge status, or PR state change.
 
 ## Features
 
@@ -10,10 +10,13 @@ A standalone [SEP-3415](https://modelcontextprotocol.io/) MCP server (Streamable
 - **Push events** (`io.modelcontextprotocol/events`):
   - `github.pr.ci_status` — CI check run execution status (`queued`, `in_progress`, `pending`) or conclusion changes, with check identities and links.
   - `github.pr.review` — New PR reviews (`APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`).
-  - `github.pr.review_comment` — New inline review comments.
+  - `github.pr.review_comment` — New inline review comments (diff comments).
+  - `github.pr.comment` — New general PR conversation comments (issue comments).
+  - `github.pr.head_commit` — PR head commit changes (`head_sha` updated by push, force-push, rebase, or merge).
+  - `github.pr.merge_status` — Mergeability (`mergeable`) or `mergeable_state` transitions (`clean`, `dirty`, `behind`, `blocked`, `unstable`, `draft`, `has_hooks`, `unknown`).
   - `github.pr.state` — PR merged, closed, reopened, draft toggled, or merge conflicts (`dirty`).
 - **Tool**:
-  - `github_pr_status` — Fetch the current state, CI check runs, reviews, and review comments for a PR.
+  - `github_pr_status` — Fetch the current state, mergeability, CI check runs, reviews, review comments, and conversation comments for a PR.
 - **Rate-limit friendly**:
   - Shared per-PR ETag conditional requests (`If-None-Match` / `304 Not Modified`).
   - Global inter-request spacing and per-PR poll intervals.
@@ -78,6 +81,26 @@ All events and `github_pr_status` take:
   "pr_number": 89
 }
 ```
+
+### Event Payloads & Behavior
+
+Every event payload includes `owner`, `repo`, `pr_number`, and `pr_url`. Unchanged polls do not emit duplicate events; the first poll establishes a baseline (except `github.pr.state`, which emits immediately if the PR is already closed or merged).
+
+| Event | Additional Payload Fields | Notes |
+| --- | --- | --- |
+| `github.pr.ci_status` | `head_sha`, `ci_status`, `ci_summary`, `check_runs` | Fires on check status, conclusion, summary, or head SHA changes. |
+| `github.pr.review` | `review_id`, `user`, `state`, `body` | One event per newly seen review ID. |
+| `github.pr.review_comment` | `comment_id`, `user`, `path`, `body` | One event per newly seen inline diff review comment ID. |
+| `github.pr.comment` | `comment_id`, `user`, `body` | One event per newly seen general PR conversation comment ID (`/issues/{n}/comments`). |
+| `github.pr.head_commit` | `head_sha`, `previous_head_sha`, `head_ref` | Fires when the PR's `head.sha` changes between polls (a multi-commit push between polls emits one transition to the latest head SHA). |
+| `github.pr.merge_status` | `head_sha`, `mergeable`, `previous_mergeable`, `mergeable_state`, `previous_mergeable_state` | Fires whenever `mergeable` (`true`/`false`/`null`) or `mergeable_state` changes. |
+| `github.pr.state` | `state`, `merged`, `draft`, `mergeable_state`, `title` | Fires on open/closed, merged, draft toggle, or entering `dirty` from a known non-dirty state (suppresses transient `unknown` flicker). |
+
+#### GitHub API Caveats
+
+- **`behind` merge state**: GitHub's REST pull request endpoint only reports `mergeable_state: "behind"` when the base branch has a branch protection rule or ruleset requiring branches to be up to date before merging. Without that rule, advancing the base branch without conflicts leaves `mergeable_state` as `clean`/`unstable`/`blocked` rather than `behind`.
+- **`unknown` merge state**: GitHub computes PR mergeability asynchronously on demand, so polls immediately after a push (or after a PR is closed/merged) may report `mergeable_state: "unknown"` (`mergeable: null`) before settling on a later poll. `github.pr.merge_status` surfaces these transitions, while `github.pr.state` suppresses transient `unknown` flicker.
+- **Polling granularity**: `github.pr.head_commit` tracks `head.sha` from the PR snapshot, so multiple commits pushed within a single poll interval produce one event with the previous and latest head SHAs rather than one event per intermediate commit.
 
 ## Development
 

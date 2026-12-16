@@ -21,8 +21,6 @@ import (
 const (
 	// listPageSize is GitHub's maximum page size for list endpoints.
 	listPageSize = 100
-	// maxListPages bounds how much of one list is read per fetch.
-	maxListPages = 10
 )
 
 // ResponseCache remembers the ETag and body of the GitHub responses that make
@@ -175,11 +173,14 @@ func (f *Client) get(ctx context.Context, path string, cache *ResponseCache) (bo
 	return body, retryAfter, nil
 }
 
-// getList reads every page of a list endpoint. decodePage receives each page
-// body and reports how many items it held.
+// getList reads every page of a list endpoint until a short final page is
+// reached. decodePage receives each page body and reports how many items it
+// held. Incomplete reads (errors, context cancellation, or rate-limit backoff
+// before the final page) return an error so the caller marks the part missing
+// instead of treating a truncated list as complete.
 func (f *Client) getList(ctx context.Context, path string, cache *ResponseCache, decodePage func(body []byte) (int, error)) (time.Duration, error) {
 	var retryAfter time.Duration
-	for page := 1; page <= maxListPages; page++ {
+	for page := 1; ; page++ {
 		body, pageRetry, err := f.get(ctx, fmt.Sprintf("%s?per_page=%d&page=%d", path, listPageSize, page), cache)
 		retryAfter = max(retryAfter, pageRetry)
 		if err != nil {
@@ -190,17 +191,20 @@ func (f *Client) getList(ctx context.Context, path string, cache *ResponseCache,
 			return retryAfter, err
 		}
 		if n < listPageSize {
-			break
+			return retryAfter, nil
+		}
+		if retryAfter > 0 {
+			return retryAfter, fmt.Errorf("github API %s rate-limited before page %d", path, page+1)
 		}
 	}
-	return retryAfter, nil
 }
 
-// FetchPR reads the PR, then its check runs, reviews and review comments. The
-// PR itself is required. The other parts are best-effort and always fetched,
-// whether or not the PR object changed: CI finishing or a new comment does not
-// necessarily modify it. A part that cannot be read is flagged in
-// Snapshot.Missing instead of being reported as empty.
+// FetchPR reads the PR, then its check runs, reviews, inline review comments,
+// and general PR conversation comments. The PR itself is required. The other
+// parts are best-effort and always fetched, whether or not the PR object
+// changed: CI finishing or a new comment does not necessarily modify it. A part
+// that cannot be read is flagged in Snapshot.Missing instead of being reported
+// as empty.
 func (f *Client) FetchPR(ctx context.Context, key pr.Key, cache *ResponseCache) (*Snapshot, time.Duration, error) {
 	return f.fetch(ctx, key, cache, true)
 }
@@ -228,6 +232,7 @@ func (f *Client) fetch(ctx context.Context, key pr.Key, cache *ResponseCache, fu
 		State          string `json:"state"`
 		Merged         bool   `json:"merged"`
 		Draft          bool   `json:"draft"`
+		Mergeable      *bool  `json:"mergeable"`
 		MergeableState string `json:"mergeable_state"`
 		HTMLURL        string `json:"html_url"`
 		Head           struct {
@@ -245,6 +250,7 @@ func (f *Client) fetch(ctx context.Context, key pr.Key, cache *ResponseCache, fu
 		State:          prResp.State,
 		Merged:         prResp.Merged,
 		Draft:          prResp.Draft,
+		Mergeable:      prResp.Mergeable,
 		MergeableState: prResp.MergeableState,
 		HTMLURL:        prResp.HTMLURL,
 		HeadSHA:        prResp.Head.SHA,
@@ -255,9 +261,10 @@ func (f *Client) fetch(ctx context.Context, key pr.Key, cache *ResponseCache, fu
 	if !full || retryAfter > 0 {
 		if full {
 			snap.Missing = MissingParts{
-				CI:       true,
-				Reviews:  true,
-				Comments: true,
+				CI:            true,
+				Reviews:       true,
+				Comments:      true,
+				IssueComments: true,
 			}
 		}
 		return snap, retryAfter, nil
@@ -284,7 +291,7 @@ func (f *Client) fetch(ctx context.Context, key pr.Key, cache *ResponseCache, fu
 	}
 
 	if retryAfter > 0 {
-		snap.Missing.Reviews, snap.Missing.Comments = true, true
+		snap.Missing.Reviews, snap.Missing.Comments, snap.Missing.IssueComments = true, true, true
 		return snap, retryAfter, nil
 	}
 	reviews, partRetry, err := f.fetchReviews(ctx, key, cache)
@@ -292,12 +299,20 @@ func (f *Client) fetch(ctx context.Context, key pr.Key, cache *ResponseCache, fu
 	snap.Missing.Reviews = part("reviews", partRetry, err)
 
 	if retryAfter > 0 {
-		snap.Missing.Comments = true
+		snap.Missing.Comments, snap.Missing.IssueComments = true, true
 		return snap, retryAfter, nil
 	}
-	comments, partRetry, err := f.fetchComments(ctx, key, cache)
+	comments, partRetry, err := f.fetchComments(ctx, fmt.Sprintf("/repos/%s/%s/pulls/%d/comments", key.Owner, key.Repo, key.Number), cache)
 	snap.Comments = comments
 	snap.Missing.Comments = part("review comments", partRetry, err)
+
+	if retryAfter > 0 {
+		snap.Missing.IssueComments = true
+		return snap, retryAfter, nil
+	}
+	issueComments, partRetry, err := f.fetchComments(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d/comments", key.Owner, key.Repo, key.Number), cache)
+	snap.IssueComments = issueComments
+	snap.Missing.IssueComments = part("issue comments", partRetry, err)
 
 	return snap, retryAfter, nil
 }
@@ -356,9 +371,8 @@ func (f *Client) fetchReviews(ctx context.Context, key pr.Key, cache *ResponseCa
 	return reviews, retryAfter, nil
 }
 
-func (f *Client) fetchComments(ctx context.Context, key pr.Key, cache *ResponseCache) ([]Comment, time.Duration, error) {
+func (f *Client) fetchComments(ctx context.Context, path string, cache *ResponseCache) ([]Comment, time.Duration, error) {
 	var comments []Comment
-	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/comments", key.Owner, key.Repo, key.Number)
 	retryAfter, err := f.getList(ctx, path, cache, func(body []byte) (int, error) {
 		var page []struct {
 			ID   int64  `json:"id"`

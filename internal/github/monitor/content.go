@@ -110,6 +110,7 @@ func ReadableSnapshot(snap *api.Snapshot) (*api.Snapshot, error) {
 	out := *snap
 	out.Reviews = append([]api.Review(nil), snap.Reviews...)
 	out.Comments = append([]api.Comment(nil), snap.Comments...)
+	out.IssueComments = append([]api.Comment(nil), snap.IssueComments...)
 	var err error
 	for i := range out.Reviews {
 		out.Reviews[i].Body, err = readableBody(out.Reviews[i].Body)
@@ -119,6 +120,12 @@ func ReadableSnapshot(snap *api.Snapshot) (*api.Snapshot, error) {
 	}
 	for i := range out.Comments {
 		out.Comments[i].Body, err = readableBody(out.Comments[i].Body)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for i := range out.IssueComments {
+		out.IssueComments[i].Body, err = readableBody(out.IssueComments[i].Body)
 		if err != nil {
 			return nil, err
 		}

@@ -61,8 +61,23 @@ func (*Server) Events() []mcpevents.EventDescriptor {
 			InputSchema: schema,
 		},
 		{
+			Name:        monitor.EventPRComment,
+			Description: "Push event fired when a new general conversation comment (not an inline review comment) is posted on a GitHub PR.",
+			InputSchema: schema,
+		},
+		{
 			Name:        monitor.EventPRReview,
 			Description: "Push event fired when a new PR review (APPROVED, CHANGES_REQUESTED, COMMENTED) is submitted.",
+			InputSchema: schema,
+		},
+		{
+			Name:        monitor.EventPRHeadCommit,
+			Description: "Push event fired when a GitHub PR moves to a new head commit (head_sha changes via push, force-push, rebase, or merge). Unchanged polls do not fire.",
+			InputSchema: schema,
+		},
+		{
+			Name:        monitor.EventPRMergeStatus,
+			Description: "Push event fired when a GitHub PR's mergeability or mergeable_state changes (such as clean, dirty, behind, blocked, unstable, draft, has_hooks, or unknown). GitHub only reports behind when the base branch requires branches to be up to date; unchanged polls do not fire.",
 			InputSchema: schema,
 		},
 		{
@@ -77,7 +92,7 @@ func (s *Server) Tools() []mcpevents.Tool {
 	return []mcpevents.Tool{
 		{
 			Name:        "github_pr_status",
-			Description: "Fetch the current state, CI check runs, reviews, and review comments for a GitHub pull request.",
+			Description: "Fetch the current state, mergeability, CI check runs, reviews, review comments, and conversation comments for a GitHub pull request.",
 			InputSchema: prInputSchema(),
 			Call: func(ctx context.Context, arguments map[string]any) (string, error) {
 				key, err := pr.FromArguments(arguments)

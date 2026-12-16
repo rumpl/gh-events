@@ -7,7 +7,8 @@ type Snapshot struct {
 	State          string       `json:"state"` // open | closed
 	Draft          bool         `json:"draft"`
 	Merged         bool         `json:"merged"`
-	MergeableState string       `json:"mergeable_state"` // clean | dirty | blocked | unstable | unknown
+	Mergeable      *bool        `json:"mergeable,omitempty"`
+	MergeableState string       `json:"mergeable_state"` // clean | dirty | behind | blocked | unstable | draft | has_hooks | unknown
 	HTMLURL        string       `json:"html_url"`
 	HeadSHA        string       `json:"head_sha"`
 	HeadRef        string       `json:"head_ref"`
@@ -16,6 +17,7 @@ type Snapshot struct {
 	CheckRuns      []CheckRun   `json:"check_runs,omitempty"`
 	Reviews        []Review     `json:"reviews,omitempty"`
 	Comments       []Comment    `json:"comments,omitempty"`
+	IssueComments  []Comment    `json:"issue_comments,omitempty"`
 	Missing        MissingParts `json:"missing,omitzero"`
 }
 
@@ -23,9 +25,10 @@ type Snapshot struct {
 // fetched. A missing part says nothing about the PR, so it is never compared
 // with a fetched one: doing so would report everything that reappears as new.
 type MissingParts struct {
-	CI       bool `json:"ci,omitempty"`
-	Reviews  bool `json:"reviews,omitempty"`
-	Comments bool `json:"comments,omitempty"`
+	CI            bool `json:"ci,omitempty"`
+	Reviews       bool `json:"reviews,omitempty"`
+	Comments      bool `json:"comments,omitempty"`
+	IssueComments bool `json:"issue_comments,omitempty"`
 }
 
 type Review struct {
