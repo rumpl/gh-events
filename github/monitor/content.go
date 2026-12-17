@@ -13,7 +13,7 @@ import (
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
 
-	"github.com/rumpl/gh-events/internal/github/api"
+	"github.com/rumpl/gh-events/github/api"
 )
 
 // readableBody converts GitHub's mixed Markdown/HTML into inert Markdown.

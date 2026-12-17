@@ -56,7 +56,7 @@ func Listen(addr, name string, source Source) (*Server, error) {
 
 	lifetime, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		proto:    protocol{name: name, source: source},
+		proto:    newProtocol(name, source),
 		listener: ln,
 		cancel:   cancel,
 		done:     make(chan struct{}),
@@ -78,6 +78,7 @@ func Listen(addr, name string, source Source) (*Server, error) {
 			defer s.handlers.Done()
 			mux.ServeHTTP(w, r)
 		}),
+		ErrorLog:          slog.NewLogLogger(s.proto.logger.Handler(), slog.LevelError),
 		BaseContext:       func(net.Listener) context.Context { return lifetime },
 		ReadHeaderTimeout: 10 * time.Second,
 	}
@@ -96,7 +97,7 @@ func (s *Server) Start() error {
 		defer close(s.done)
 		err := s.httpSrv.Serve(s.listener)
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			slog.Error("MCP server stopped", "server", s.proto.name, "error", err)
+			s.proto.logger.Error("MCP server stopped", "server", s.proto.name, "error", err)
 			s.errors <- fmt.Errorf("%s: %w", s.proto.name, err)
 		}
 	}()
@@ -106,8 +107,9 @@ func (s *Server) Start() error {
 // Errors reports unexpected serving failures; normal shutdown sends no error.
 func (s *Server) Errors() <-chan error { return s.errors }
 
-// SetStreamGuard is configured before clients are started. It binds owned
-// streams to authenticated logical subscriptions, independent of wire IDs.
+// SetStreamGuard installs an HTTP stream admission check before Start. On
+// success the guard returns a context derived from r.Context(), a callback
+// after the active notification, and a cleanup callback. Errors deny access.
 func (s *Server) SetStreamGuard(guard func(*http.Request, string, map[string]any) (context.Context, func(), func(), error)) {
 	s.streamGuard = guard
 }
@@ -264,7 +266,7 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request, para
 		ready = activated
 		defer done()
 	}
-	events, unsubscribe, err := s.proto.source.Subscribe(cp.Name, cp.Arguments)
+	events, unsubscribe, err := s.proto.source.Subscribe(streamCtx, cp.Name, cp.Arguments)
 	if err != nil {
 		reply.err(&rpcError{Code: -32602, Message: err.Error()})
 		return

@@ -12,10 +12,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/rumpl/gh-events/internal/github/api"
-	"github.com/rumpl/gh-events/internal/github/monitor"
-	"github.com/rumpl/gh-events/internal/github/pr"
-	"github.com/rumpl/gh-events/internal/mcpevents"
+	"github.com/rumpl/gh-events/github/api"
+	"github.com/rumpl/gh-events/github/monitor"
+	"github.com/rumpl/gh-events/github/pr"
+	"github.com/rumpl/gh-events/mcpevents"
 )
 
 type fakeFetcher struct {
@@ -65,167 +65,78 @@ func (f *fakeFetcher) waitForFetch(t *testing.T) {
 	}
 }
 
-func TestPollerIgnoresMergeableStateFlicker(t *testing.T) {
-	t.Parallel()
-
-	t.Run("flicker and conflict", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			ctx := t.Context()
-			fetcher := newFakeFetcher(&api.Snapshot{
-				Number:         42,
-				Title:          "Flicker test",
-				State:          "open",
-				Merged:         false,
-				MergeableState: "blocked",
-				HTMLURL:        "https://github.com/docker/sandboxes/pull/42",
-			})
-
-			poller := monitor.New(ctx, monitor.Config{
-				Fetcher:         fetcher,
-				MinPollInterval: 30 * time.Second,
-				RequestSpacing:  1500 * time.Millisecond,
-			})
-			poller.Start()
-			defer poller.Close()
-
-			evCh, unsub := mustSubscribe(t, poller, monitor.EventPRState, pr.Key{
-				Owner:  "docker",
-				Repo:   "sandboxes",
-				Number: 42,
-			})
-			defer unsub()
-
-			fetcher.waitForFetch(t)
-			synctest.Wait()
-
-			// Simulate transient GitHub "unknown" -> "blocked" flicker.
-			fetcher.SetSnapshot(&api.Snapshot{
-				Number:         42,
-				Title:          "Flicker test",
-				State:          "open",
-				Merged:         false,
-				MergeableState: "unknown",
-				HTMLURL:        "https://github.com/docker/sandboxes/pull/42",
-			})
-			fetcher.waitForFetch(t)
-			synctest.Wait()
-
-			fetcher.SetSnapshot(&api.Snapshot{
-				Number:         42,
-				Title:          "Flicker test",
-				State:          "open",
-				Merged:         false,
-				MergeableState: "blocked",
-				HTMLURL:        "https://github.com/docker/sandboxes/pull/42",
-			})
-			fetcher.waitForFetch(t)
-			synctest.Wait()
-
-			select {
-			case ev := <-evCh:
-				require.Failf(t, "unexpected event on blocked->unknown->blocked flicker", "%+v", ev)
-			default:
+func TestStateConditionsPerSubscriber(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		key, err := pr.New("docker", "go-chat", 89)
+		require.NoError(t, err)
+		queued := func(position int) *api.Snapshot {
+			return &api.Snapshot{
+				State: "open", MergeableState: "dirty",
+				MergeQueue: &api.MergeQueue{Queued: true, Position: position, State: "QUEUED"},
 			}
-
-			// Real merge conflict ("dirty") MUST emit once.
-			fetcher.SetSnapshot(&api.Snapshot{
-				Number:         42,
-				Title:          "Flicker test",
-				State:          "open",
-				Merged:         false,
-				MergeableState: "dirty",
-				HTMLURL:        "https://github.com/docker/sandboxes/pull/42",
-			})
-			fetcher.waitForFetch(t)
-			synctest.Wait()
-
-			select {
-			case ev := <-evCh:
-				assert.Equal(t, "dirty", ev.Data["mergeable_state"])
-			default:
-				require.Fail(t, "expected merge conflict event")
-			}
-
-			// Subsequent dirty -> unknown -> dirty flicker must NOT re-emit.
-			fetcher.SetSnapshot(&api.Snapshot{
-				Number:         42,
-				Title:          "Flicker test",
-				State:          "open",
-				Merged:         false,
-				MergeableState: "unknown",
-				HTMLURL:        "https://github.com/docker/sandboxes/pull/42",
-			})
-			fetcher.waitForFetch(t)
-			synctest.Wait()
-
-			fetcher.SetSnapshot(&api.Snapshot{
-				Number:         42,
-				Title:          "Flicker test",
-				State:          "open",
-				Merged:         false,
-				MergeableState: "dirty",
-				HTMLURL:        "https://github.com/docker/sandboxes/pull/42",
-			})
-			fetcher.waitForFetch(t)
-			synctest.Wait()
-
-			select {
-			case ev := <-evCh:
-				require.Failf(t, "unexpected duplicate event on dirty->unknown->dirty flicker", "%+v", ev)
-			default:
-			}
+		}
+		fetcher := newFakeFetcher(queued(2))
+		p := monitor.New(t.Context(), monitor.Config{Fetcher: fetcher})
+		defer p.Close()
+		var effects []string
+		p.SetOnPRMerged(func(context.Context, pr.Key) { effects = append(effects, "merged") })
+		events, unsub, err := p.SubscribeWithOptions(t.Context(), monitor.EventPRState, key, nil, monitor.SubscribeOptions{
+			Reported: map[string]bool{monitor.ConditionConflicts: true},
+			Save: func(_ context.Context, reported map[string]bool) error {
+				if reported[monitor.ConditionMergeQueue] {
+					effects = append(effects, "queued")
+				} else {
+					effects = append(effects, "removed")
+				}
+				return nil
+			},
 		})
-	})
+		require.NoError(t, err)
+		defer unsub()
+		p.Start()
+		fetcher.waitForFetch(t)
+		synctest.Wait()
+		require.Len(t, events, 1)
+		added := (<-events).Data
+		assert.Equal(t, true, added["merge_queue"])
+		assert.Equal(t, "QUEUED", added["merge_queue_state"])
+		assert.Equal(t, 2, added["merge_queue_position"])
 
-	t.Run("startup unknown baseline to dirty", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			ctx := t.Context()
-			fetcher := newFakeFetcher(&api.Snapshot{
-				Number:         43,
-				Title:          "Startup unknown baseline",
-				State:          "open",
-				Merged:         false,
-				MergeableState: "unknown",
-				HTMLURL:        "https://github.com/docker/sandboxes/pull/43",
-			})
+		late, stop := mustSubscribe(t, p, monitor.EventPRState, key)
+		defer stop()
+		require.Len(t, late, 2)
+		assert.Equal(t, true, (<-late).Data["merge_conflicts"])
+		assert.Equal(t, added, (<-late).Data)
 
-			poller := monitor.New(ctx, monitor.Config{
-				Fetcher:         fetcher,
-				MinPollInterval: 30 * time.Second,
-				RequestSpacing:  1500 * time.Millisecond,
-			})
-			poller.Start()
-			defer poller.Close()
-
-			evCh, unsub := mustSubscribe(t, poller, monitor.EventPRState, pr.Key{
-				Owner:  "docker",
-				Repo:   "sandboxes",
-				Number: 43,
-			})
-			defer unsub()
-
+		poll := func(s *api.Snapshot) {
+			fetcher.SetSnapshot(s)
 			fetcher.waitForFetch(t)
 			synctest.Wait()
-
-			fetcher.SetSnapshot(&api.Snapshot{
-				Number:         43,
-				Title:          "Startup unknown baseline",
-				State:          "open",
-				Merged:         false,
-				MergeableState: "dirty",
-				HTMLURL:        "https://github.com/docker/sandboxes/pull/43",
-			})
-			fetcher.waitForFetch(t)
-			synctest.Wait()
-
-			select {
-			case ev := <-evCh:
-				require.Failf(t, "unexpected event on initial unknown->dirty baseline", "%+v", ev)
-			default:
-			}
+		}
+		poll(queued(1))
+		poll(&api.Snapshot{State: "open", MergeableState: "unknown"})
+		assert.Empty(t, events)
+		assert.Empty(t, late)
+		poll(&api.Snapshot{
+			State: "open", MergeableState: "clean",
+			MergeQueue: &api.MergeQueue{RemovalReason: "Checks failed", RemovedBy: "bot"},
 		})
+		for _, ch := range []<-chan mcpevents.Event{events, late} {
+			require.Len(t, ch, 2)
+			assert.Equal(t, false, (<-ch).Data["merge_conflicts"])
+			removed := (<-ch).Data
+			assert.Equal(t, false, removed["merge_queue"])
+			assert.Equal(t, "Checks failed", removed["merge_queue_removal_reason"])
+			assert.Equal(t, "bot", removed["merge_queue_removed_by"])
+			assert.NotEmpty(t, removed["summary"])
+		}
+		poll(queued(1))
+		poll(&api.Snapshot{State: "closed", Merged: true})
+		require.Len(t, events, 3)
+		assert.Equal(t, true, (<-events).Data["merge_conflicts"])
+		assert.Equal(t, true, (<-events).Data["merge_queue"])
+		assert.Equal(t, true, (<-events).Data["merged_via_queue"])
+		assert.Equal(t, []string{"queued", "removed", "queued", "merged"}, effects)
 	})
 }
 
@@ -389,7 +300,7 @@ func TestPollerGivesEveryWatchedPRItsTurn(t *testing.T) {
 
 func mustSubscribe(t *testing.T, p *monitor.Poller, event string, key pr.Key) (<-chan mcpevents.Event, func()) {
 	t.Helper()
-	ch, unsub, err := p.Subscribe(event, key, nil)
+	ch, unsub, err := p.Subscribe(t.Context(), event, key, nil)
 	require.NoError(t, err)
 	return ch, unsub
 }
@@ -681,7 +592,7 @@ func TestPollerEmitsMergeStatusTransitions(t *testing.T) {
 				{boolPtr(true), "behind", true, true, "clean", false},
 				{boolPtr(false), "dirty", true, false, "behind", true},
 				{nil, "unknown", false, nil, "dirty", false},
-				{boolPtr(true), "clean", nil, true, "unknown", false},
+				{boolPtr(true), "clean", nil, true, "unknown", true},
 			}
 			for _, step := range steps {
 				fetcher.SetSnapshot(snapshot(step.mergeable, step.state))
@@ -700,7 +611,8 @@ func TestPollerEmitsMergeStatusTransitions(t *testing.T) {
 				if step.expectPRState {
 					require.Len(t, stateEvents, 1)
 					stEv := <-stateEvents
-					assert.Equal(t, "dirty", stEv.Data["mergeable_state"])
+					assert.Equal(t, step.state, stEv.Data["mergeable_state"])
+					assert.Equal(t, step.state == "dirty", stEv.Data["merge_conflicts"])
 				} else {
 					assert.Empty(t, stateEvents)
 				}
@@ -714,7 +626,7 @@ func TestPollerEmitsMergeStatusTransitions(t *testing.T) {
 		})
 	})
 
-	t.Run("startup unknown to dirty emits merge_status but not state", func(t *testing.T) {
+	t.Run("startup unknown to dirty reports the first known conflict", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			key := pr.Key{
@@ -761,7 +673,8 @@ func TestPollerEmitsMergeStatusTransitions(t *testing.T) {
 			assert.Equal(t, "dirty", ev.Data["mergeable_state"])
 			assert.Nil(t, ev.Data["previous_mergeable"])
 			assert.Equal(t, false, ev.Data["mergeable"])
-			assert.Empty(t, stateEvents, "github.pr.state retains startup unknown suppression")
+			require.Len(t, stateEvents, 1)
+			assert.Equal(t, true, (<-stateEvents).Data["merge_conflicts"])
 		})
 	})
 

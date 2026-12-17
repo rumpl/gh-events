@@ -16,10 +16,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/rumpl/gh-events/internal/github/api"
-	"github.com/rumpl/gh-events/internal/github/mcpserver"
-	"github.com/rumpl/gh-events/internal/github/monitor"
-	"github.com/rumpl/gh-events/internal/github/pr"
+	"github.com/rumpl/gh-events/github/api"
+	"github.com/rumpl/gh-events/github/mcpserver"
+	"github.com/rumpl/gh-events/github/monitor"
+	"github.com/rumpl/gh-events/github/pr"
+	"github.com/rumpl/gh-events/mcpevents"
 )
 
 type fakeFetcher struct {
@@ -185,6 +186,16 @@ func TestGitHubEventsMCPServerEndToEnd(t *testing.T) {
 
 	srv, err := mcpserver.Listen("", poller)
 	require.NoError(t, err)
+	type listenerID struct{}
+	srv.SetStreamGuard(func(r *http.Request, _ string, _ map[string]any) (context.Context, func(), func(), error) {
+		return context.WithValue(r.Context(), listenerID{}, "listener"), func() {}, func() {}, nil
+	})
+	srv.SetSubscribeOptions(func(ctx context.Context, event string, key pr.Key) (monitor.SubscribeOptions, error) {
+		if event == monitor.EventPRState && ctx.Value(listenerID{}) == "listener" && key.Number == 89 {
+			return monitor.SubscribeOptions{Reported: map[string]bool{monitor.ConditionConflicts: true}}, nil
+		}
+		return monitor.SubscribeOptions{}, nil
+	})
 	require.NoError(t, srv.Start())
 	defer func() { _ = srv.Close(ctx) }()
 
@@ -299,6 +310,8 @@ func TestGitHubEventsMCPServerEndToEnd(t *testing.T) {
 	}
 
 	ciEvent := awaitEvent(ciStream, "ci_status")
+	resolved := awaitEvent(stateStream, "resolved conflict")
+	assert.Equal(t, false, resolved.Params["data"].(map[string]any)["merge_conflicts"])
 	stateEvent := awaitEvent(stateStream, "state")
 	headEvent := awaitEvent(headStream, "head_commit")
 	commentEvent := awaitEvent(commentStream, "comment")
@@ -333,6 +346,14 @@ func TestGitHubEventsMCPServerEndToEnd(t *testing.T) {
 	assert.Equal(t, "clean", mergeData["previous_mergeable_state"])
 	assert.Equal(t, true, mergeData["mergeable"])
 	assert.Equal(t, true, mergeData["previous_mergeable"])
+
+	var inspector mcpevents.Inspector = srv
+	assert.Equal(t, mcpserver.Name, inspector.SourceName())
+	subs := inspector.ListLiveSubscriptions()
+	require.Len(t, subs, 5)
+	assert.NotEmpty(t, inspector.RecentEventLogs(1))
+	assert.True(t, inspector.CancelLiveSubscription(subs[0].ID))
+	assert.Len(t, inspector.ListLiveSubscriptions(), 4)
 }
 
 func TestGitHubEventsMCPServerStdioEndToEnd(t *testing.T) {

@@ -5,7 +5,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/rumpl/gh-events/internal/github/pr"
+	"github.com/rumpl/gh-events/github/pr"
 )
 
 func TestParseURL(t *testing.T) {

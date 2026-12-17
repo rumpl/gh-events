@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"log/slog"
 	"sync"
 	"time"
 )
@@ -20,7 +19,7 @@ func ServeStdio(ctx context.Context, name string, source Source, r io.Reader, w 
 	defer cancelAll()
 
 	st := &stdioServer{
-		proto:    protocol{name: name, source: source},
+		proto:    newProtocol(name, source),
 		w:        w,
 		inflight: make(map[string]context.CancelFunc),
 	}
@@ -111,7 +110,7 @@ func (s *stdioServer) writeResponse(id json.RawMessage, key string, value any) {
 		return
 	}
 	if err := s.writeRaw(data); err != nil {
-		slog.Debug("stdio write failed", "error", err)
+		s.proto.logger.Debug("stdio write failed", "error", err)
 	}
 }
 
@@ -158,7 +157,7 @@ func (s *stdioServer) cancelRequest(id json.RawMessage) {
 func (s *stdioServer) handleLine(ctx context.Context, line []byte) {
 	var req rpcRequest
 	if err := json.Unmarshal(line, &req); err != nil {
-		slog.Debug("ignoring malformed stdio JSON-RPC message", "error", err)
+		s.proto.logger.Debug("ignoring malformed stdio JSON-RPC message", "error", err)
 		return
 	}
 
@@ -227,13 +226,14 @@ func (s *stdioServer) startEventsStream(ctx context.Context, id json.RawMessage,
 		s.writeError(id, rpcErr)
 		return
 	}
-	events, unsubscribe, err := s.proto.source.Subscribe(cp.Name, cp.Arguments)
+	streamCtx, cancel := context.WithCancel(ctx)
+	events, unsubscribe, err := s.proto.source.Subscribe(streamCtx, cp.Name, cp.Arguments)
 	if err != nil {
+		cancel()
 		s.writeError(id, &rpcError{Code: -32602, Message: err.Error()})
 		return
 	}
 
-	streamCtx, cancel := context.WithCancel(ctx)
 	key := s.trackRequest(id, cancel)
 	s.wg.Add(1)
 	go func() {

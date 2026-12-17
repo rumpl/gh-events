@@ -2,6 +2,14 @@ package mcpevents
 
 import "time"
 
+// Inspector provides in-process access to a source's streams and event history.
+type Inspector interface {
+	SourceName() string
+	ListLiveSubscriptions() []SubscriptionSnapshot
+	RecentEventLogs(limit int) []EventLogEntry
+	CancelLiveSubscription(id string) bool
+}
+
 // SubscriptionSnapshot describes one live SEP-3415 event stream on an MCP server.
 type SubscriptionSnapshot struct {
 	ID          string         `json:"id"`
