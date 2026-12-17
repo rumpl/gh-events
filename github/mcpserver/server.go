@@ -58,6 +58,11 @@ func (*Server) Events() []mcpevents.EventDescriptor {
 			InputSchema: schema,
 		},
 		{
+			Name:        monitor.EventPRCIResult,
+			Description: "Compact CI results, typically at most two notifications per commit: the first failure while checks are pending, then completion. Reruns can notify again if the result or set of failed check names changes.",
+			InputSchema: schema,
+		},
+		{
 			Name:        monitor.EventPRReviewComment,
 			Description: "Push event fired when a new inline review comment is posted on a GitHub PR.",
 			InputSchema: schema,

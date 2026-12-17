@@ -9,6 +9,7 @@ Watch GitHub pull requests from Go or run a standalone [SEP-3415](https://modelc
   - **stdio** (`-stdio`) with newline-delimited JSON-RPC, concurrent event subscriptions, and `notifications/cancelled` support.
 - **Push events** (`io.modelcontextprotocol/events`):
   - `github.pr.ci_status` — CI check run execution status (`queued`, `in_progress`, `pending`) or conclusion changes, with check identities and links.
+  - `github.pr.ci_result` — Compact CI notifications for the first failure and completion, without progress updates.
   - `github.pr.review` — New PR reviews (`APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`).
   - `github.pr.review_comment` — New inline review comments (diff comments).
   - `github.pr.comment` — New general PR conversation comments (issue comments).
@@ -89,12 +90,24 @@ Every event includes `owner`, `repo`, `pr_number` and `pr_url`. The first poll e
 | Event | Additional Payload Fields | Notes |
 | --- | --- | --- |
 | `github.pr.ci_status` | `head_sha`, `ci_status`, `ci_summary`, `check_runs` | Fires on check status, conclusion, summary, or head SHA changes. |
+| `github.pr.ci_result` | `head_sha`, `phase`, `result`, `counts`, `failed_checks`, `summary` | Typically at most two notifications per commit: [first failure and completion](#compact-ci-results). Reruns can report changed results. |
 | `github.pr.review` | `review_id`, `user`, `state`, `body` | One event per newly seen review ID. |
 | `github.pr.review_comment` | `comment_id`, `user`, `path`, `body` | One event per newly seen inline diff review comment ID. |
 | `github.pr.comment` | `comment_id`, `user`, `body` | One event per newly seen general PR conversation comment ID (`/issues/{n}/comments`). |
 | `github.pr.head_commit` | `head_sha`, `previous_head_sha`, `head_ref` | Fires when the PR's `head.sha` changes between polls (a multi-commit push between polls emits one transition to the latest head SHA). |
 | `github.pr.merge_status` | `head_sha`, `mergeable`, `previous_mergeable`, `mergeable_state`, `previous_mergeable_state` | Fires whenever `mergeable` (`true`/`false`/`null`) or `mergeable_state` changes. |
 | `github.pr.state` | `state`, `merged`, `draft`, `mergeable_state`, `title` | Reports closure, reopening, merges and draft changes. A merge carries `merged_via_queue: true` if the last known queue membership was positive. |
+
+#### Compact CI results
+
+Subscribe to `github.pr.ci_result` over HTTP or stdio, or call `p.Subscribe(ctx, monitor.EventPRCIResult, key, nil)` in Go. The first full poll with readable checks sets a silent baseline for the PR. A new head SHA replaces the previous run without a restart notification. An empty check list is not a completion.
+
+- `failing` fires once per head SHA when the first failure appears while other checks are pending.
+- `completed` fires when all checks finish. If the first failure appears at completion, only `completed` fires. Late checks and reruns notify again only if the result or the set of failed check names differs from the last completion for that SHA.
+
+`counts` (`monitor.CICounts`) includes `total`, `passed`, `failed`, `skipped` and `pending`. `failure`, `timed_out`, `cancelled`, `action_required` and `startup_failure` count as failures. The `result` is `failure` if any check failed, `success` if at least one passed and none failed, or `neutral` if all were skipped or neutral.
+
+`failed_checks` (`[]monitor.FailedCheck`) contains only `name`, `conclusion` and `html_url` for each failure. It is `[]` when no checks failed. Use `github.pr.ci_status` for the full check list and progress updates.
 
 #### Conflicts and merge queue
 
