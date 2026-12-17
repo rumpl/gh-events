@@ -6,9 +6,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/rumpl/gh-events/internal/github/api"
-	"github.com/rumpl/gh-events/internal/github/pr"
-	"github.com/rumpl/gh-events/internal/mcpevents"
+	"github.com/rumpl/gh-events/github/api"
+	"github.com/rumpl/gh-events/github/pr"
+	"github.com/rumpl/gh-events/mcpevents"
 )
 
 func TestGitHubEventContent(t *testing.T) {

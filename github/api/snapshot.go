@@ -1,14 +1,17 @@
 package api
 
-// Snapshot is the state of one pull request as read from the REST API.
+// Snapshot combines the REST pull request with its optional GraphQL queue entry.
 type Snapshot struct {
 	Number         int          `json:"number"`
 	Title          string       `json:"title"`
+	CreatedAt      string       `json:"created_at,omitempty"`
 	State          string       `json:"state"` // open | closed
 	Draft          bool         `json:"draft"`
 	Merged         bool         `json:"merged"`
 	Mergeable      *bool        `json:"mergeable,omitempty"`
 	MergeableState string       `json:"mergeable_state"` // clean | dirty | behind | blocked | unstable | draft | has_hooks | unknown
+	Conflicts      bool         `json:"conflicts,omitempty"`
+	MergeQueue     *MergeQueue  `json:"merge_queue,omitempty"` // nil if unknown
 	HTMLURL        string       `json:"html_url"`
 	HeadSHA        string       `json:"head_sha"`
 	HeadRef        string       `json:"head_ref"`
@@ -19,6 +22,15 @@ type Snapshot struct {
 	Comments       []Comment    `json:"comments,omitempty"`
 	IssueComments  []Comment    `json:"issue_comments,omitempty"`
 	Missing        MissingParts `json:"missing,omitzero"`
+}
+
+// MergeQueue describes membership, or the most recent removal if GitHub reports one.
+type MergeQueue struct {
+	Queued        bool   `json:"queued"`
+	State         string `json:"state,omitempty"`
+	Position      int    `json:"position,omitempty"`
+	RemovalReason string `json:"removal_reason,omitempty"`
+	RemovedBy     string `json:"removed_by,omitempty"`
 }
 
 // MissingParts flags the best-effort parts of a snapshot that could not be

@@ -5,38 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-type streamSource struct {
-	mu           sync.Mutex
-	events       []EventDescriptor
-	tools        []Tool
-	ch           chan Event
-	unsubscribed chan struct{}
-}
-
-func (s *streamSource) Events() []EventDescriptor { return s.events }
-func (s *streamSource) Tools() []Tool             { return s.tools }
-func (s *streamSource) Subscribe(_ string, _ map[string]any) (<-chan Event, func(), error) {
-	s.mu.Lock()
-	ch := s.ch
-	unsubCh := s.unsubscribed
-	s.mu.Unlock()
-	var once sync.Once
-	return ch, func() {
-		once.Do(func() {
-			if unsubCh != nil {
-				close(unsubCh)
-			}
-		})
-	}, nil
-}
 
 func TestServeStdioLifecycleAndCancellation(t *testing.T) {
 	t.Parallel()
@@ -46,7 +20,7 @@ func TestServeStdioLifecycleAndCancellation(t *testing.T) {
 
 	evCh := make(chan Event, 4)
 	unsubCh := make(chan struct{})
-	src := &streamSource{
+	src := &stubSource{
 		events: []EventDescriptor{
 			{Name: "test.event", Description: "test", InputSchema: map[string]any{"type": "object"}},
 		},
@@ -58,11 +32,13 @@ func TestServeStdioLifecycleAndCancellation(t *testing.T) {
 				},
 			},
 		},
+		subscribed:   make(chan context.Context, 1),
 		ch:           evCh,
 		unsubscribed: unsubCh,
 	}
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	type key struct{}
+	ctx, cancel := context.WithTimeout(context.WithValue(t.Context(), key{}, "stdio"), 5*time.Second)
 	defer cancel()
 
 	done := make(chan error, 1)
@@ -115,6 +91,8 @@ func TestServeStdioLifecycleAndCancellation(t *testing.T) {
 		"params":  map[string]any{"name": "test.event", "arguments": map[string]any{}},
 	})
 	activeMsg := next()
+	streamCtx := <-src.subscribed
+	assert.Equal(t, "stdio", streamCtx.Value(key{}))
 	assert.Equal(t, "notifications/events/active", activeMsg["method"])
 	meta := activeMsg["params"].(map[string]any)["_meta"].(map[string]any)
 	assert.Equal(t, float64(2), meta[subscriptionIDMeta])
@@ -155,6 +133,7 @@ func TestServeStdioLifecycleAndCancellation(t *testing.T) {
 		require.Fail(t, "expected unsubscribe after notifications/cancelled")
 	}
 
+	assert.ErrorIs(t, streamCtx.Err(), context.Canceled)
 	completeMsg := next()
 	assert.Equal(t, float64(2), completeMsg["id"])
 	assert.Equal(t, "complete", completeMsg["result"].(map[string]any)["resultType"])

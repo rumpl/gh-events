@@ -1,18 +1,22 @@
+// Package monitor polls GitHub pull requests and shares updates across subscribers.
 package monitor
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
+	"net/http"
 	"slices"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
 
-	"github.com/rumpl/gh-events/internal/github/api"
-	"github.com/rumpl/gh-events/internal/github/pr"
-	"github.com/rumpl/gh-events/internal/mcpevents"
+	"github.com/rumpl/gh-events/github/api"
+	"github.com/rumpl/gh-events/github/pr"
+	"github.com/rumpl/gh-events/mcpevents"
 )
 
 const (
@@ -53,7 +57,8 @@ func inheritMissing(s, prev *api.Snapshot) {
 	}
 }
 
-// Fetcher abstracts GitHub REST API calls for testability.
+// Fetcher supplies snapshots to the poller. A fetcher that also implements
+// api.Client.FetchStatus can serve Statuses without fetching reviews and checks.
 type Fetcher interface {
 	// FetchPR returns the PR's current snapshot. cache carries conditional-request
 	// state between successive fetches of the same PR and may be nil. A positive
@@ -70,38 +75,38 @@ type subscriber struct {
 	createdAt   time.Time
 	lastEventAt time.Time
 	delivered   int
-	closeOnce   sync.Once
-}
-
-func (s *subscriber) closeCh() {
-	s.closeOnce.Do(func() {
-		close(s.ch)
-	})
+	stopCancel  func() bool
+	options     SubscribeOptions
+	seenState   bool
 }
 
 type watchedPR struct {
-	key                     pr.Key
-	cache                   *api.ResponseCache
-	lastSnap                *api.Snapshot
-	lastPolled              time.Time
-	subs                    map[string]*subscriber
-	requested               bool
-	full                    bool
-	done                    chan struct{}
-	lastErr                 error
-	statusAt                time.Time
-	fullAt                  time.Time
-	eventSnap               *api.Snapshot
-	lastKnownMergeableState string
-	fetchingFull            bool
-	fetching                bool
-	mergedNotified          bool
+	key            pr.Key
+	cache          *api.ResponseCache
+	lastSnap       *api.Snapshot
+	lastPolled     time.Time
+	subs           map[string]*subscriber
+	refresh        *refresh
+	lastErr        error
+	lastFull       bool
+	eventSnap      *api.Snapshot
+	queueKnown     bool
+	lastUsed       uint64
+	fetching       bool
+	mergedNotified bool
 }
 
+// Config controls polling and the built-in GitHub API client. See api.Config
+// for client defaults and api.NewClient for token resolution.
 type Config struct {
-	RequestSpacing  time.Duration // minimum global delay between ANY two GitHub API calls
-	MinPollInterval time.Duration // minimum delay before re-polling the same PR
-	Fetcher         Fetcher
+	Token           string
+	BaseURL         string
+	HTTPClient      *http.Client
+	UserAgent       string
+	Logger          *slog.Logger  // shared by the poller, built-in client and MCP server
+	RequestSpacing  time.Duration // defaults to 1.5s between requests
+	MinPollInterval time.Duration // defaults to 30s between polls of one PR
+	Fetcher         Fetcher       // replaces the built-in client when set
 }
 
 // Poller polls every watched PR in turn, at a single shared, rate-limited pace.
@@ -121,11 +126,13 @@ type Poller struct {
 	ctx         context.Context
 	done        chan struct{}
 	callbacks   sync.WaitGroup
+	effects     []func(context.Context)
+	access      uint64
+	pending     int
 }
 
-// SetOnPRMerged registers a callback invoked whenever a polled snapshot reports
-// a merged PR. It is invoked outside the poller mutex so the callback may safely
-// stop listeners or update storage.
+// SetOnPRMerged registers an asynchronous callback for the first observation
+// of a merge per cached PR. Close cancels and waits for running callbacks.
 func (p *Poller) SetOnPRMerged(fn func(context.Context, pr.Key)) {
 	p.mu.Lock()
 	p.onPRMerged = fn
@@ -140,11 +147,19 @@ func New(ctx context.Context, cfg Config) *Poller {
 	if cfg.MinPollInterval <= 0 {
 		cfg.MinPollInterval = 30 * time.Second
 	}
+	cfg.Logger = cmp.Or(cfg.Logger, slog.Default())
 	if cfg.Fetcher == nil {
-		cfg.Fetcher = api.NewClient(ctx, cfg.RequestSpacing)
+		cfg.Fetcher = api.NewClient(ctx, api.Config{
+			Token:          cfg.Token,
+			BaseURL:        cfg.BaseURL,
+			HTTPClient:     cfg.HTTPClient,
+			UserAgent:      cfg.UserAgent,
+			Logger:         cfg.Logger,
+			RequestSpacing: cfg.RequestSpacing,
+		})
 	}
 	loopCtx, cancel := context.WithCancel(ctx)
-	p := &Poller{
+	return &Poller{
 		cfg:     cfg,
 		watches: make(map[pr.Key]*watchedPR),
 		wakeup:  make(chan struct{}, 1),
@@ -152,8 +167,9 @@ func New(ctx context.Context, cfg Config) *Poller {
 		ctx:     loopCtx,
 		done:    make(chan struct{}),
 	}
-	return p
 }
+
+func (p *Poller) Logger() *slog.Logger { return p.cfg.Logger }
 
 func (p *Poller) Start() { p.startOnce.Do(func() { go p.loop(p.ctx) }) }
 
@@ -162,13 +178,30 @@ func (p *Poller) Close() {
 		p.cancel()
 		p.startOnce.Do(func() { close(p.done) })
 		<-p.done
+		p.mu.Lock()
+		for _, w := range p.watches {
+			for id := range w.subs {
+				w.unsubscribe(id)
+			}
+		}
+		p.mu.Unlock()
 		p.callbacks.Wait()
 	})
 }
 
-// Subscribe watches key for eventName. arguments are the raw subscription
-// arguments key was parsed from, kept only so the subscription can be inspected.
-func (p *Poller) Subscribe(eventName string, key pr.Key, arguments map[string]any) (<-chan mcpevents.Event, func(), error) {
+// Subscribe watches key until ctx is canceled, unsubscribe is called, or the
+// poller is closed. The stream context belongs to this subscriber, not to the
+// shared GitHub requests. Arguments are retained for inspection only.
+func (p *Poller) Subscribe(ctx context.Context, eventName string, key pr.Key, arguments map[string]any) (<-chan mcpevents.Event, func(), error) {
+	return p.SubscribeWithOptions(ctx, eventName, key, arguments, SubscribeOptions{})
+}
+
+// SubscribeWithOptions seeds per-subscriber condition memory independently of
+// the inspectable arguments. Only EventPRState uses options.
+func (p *Poller) SubscribeWithOptions(ctx context.Context, eventName string, key pr.Key, arguments map[string]any, options SubscribeOptions) (<-chan mcpevents.Event, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	key, err := pr.New(key.Owner, key.Repo, key.Number)
 	if err != nil {
 		return nil, nil, err
@@ -177,37 +210,49 @@ func (p *Poller) Subscribe(eventName string, key pr.Key, arguments map[string]an
 		id:        uuid.New().String(),
 		eventName: eventName,
 		key:       key,
-		arguments: arguments,
+		arguments: maps.Clone(arguments),
 		ch:        make(chan mcpevents.Event, 32),
 		createdAt: time.Now().UTC(),
 	}
 
-	p.mu.Lock()
-	w := p.watches[key]
-	if w == nil {
-		w = &watchedPR{
-			key:   key,
-			cache: api.NewResponseCache(),
-			subs:  make(map[string]*subscriber),
-		}
-		p.watches[key] = w
+	if eventName == EventPRState {
+		sub.options = options
+		sub.options.Reported = make(map[string]bool)
+		maps.Copy(sub.options.Reported, options.Reported)
 	}
-	w.subs[sub.id] = sub
-	p.mu.Unlock()
 
-	p.signal()
-
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	w, err := p.watchLocked(key)
+	if err != nil {
+		return nil, nil, err
+	}
 	unsub := func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		if cur := p.watches[key]; cur != nil {
-			if existing, ok := cur.subs[sub.id]; ok {
-				delete(cur.subs, sub.id)
-				existing.closeCh()
-			}
-		}
+		w.unsubscribe(sub.id)
 	}
+	sub.stopCancel = context.AfterFunc(ctx, unsub)
+	w.subs[sub.id] = sub
+	if eventName == EventPRState && w.fresh(false) {
+		p.reportStateLocked(w, nil, slices.Values([]*subscriber{sub}))
+	}
+	p.signal()
 	return sub.ch, unsub, nil
+}
+
+// The poller lock serializes cancellation, explicit unsubscribe and delivery.
+func (w *watchedPR) unsubscribe(id string) bool {
+	sub, ok := w.subs[id]
+	if ok {
+		delete(w.subs, id)
+		sub.stopCancel()
+		close(sub.ch)
+	}
+	return ok
 }
 
 // ListSubscriptions returns a snapshot of all active GitHub PR event subscriptions.
@@ -240,9 +285,7 @@ func (p *Poller) CancelSubscription(id string) bool {
 	defer p.mu.Unlock()
 
 	for _, w := range p.watches {
-		if sub, ok := w.subs[id]; ok {
-			delete(w.subs, id)
-			sub.closeCh()
+		if w.unsubscribe(id) {
 			return true
 		}
 	}
@@ -256,8 +299,13 @@ func (p *Poller) RecentEvents(limit int) []mcpevents.EventLogEntry {
 	return p.history.Recent(limit)
 }
 
-// FetchNow uses the same bounded serial scheduler as follows and display demand.
+// FetchNow reuses a full snapshot for two minutes. Otherwise it waits for a
+// shared full refresh or returns an error. Canceling one caller does not stop
+// the refresh. The returned snapshot is shared and must be treated as read-only.
 func (p *Poller) FetchNow(ctx context.Context, key pr.Key) (*api.Snapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	key, err := pr.New(key.Owner, key.Repo, key.Number)
 	if err != nil {
 		return nil, err
@@ -268,23 +316,19 @@ func (p *Poller) FetchNow(ctx context.Context, key pr.Key) (*api.Snapshot, error
 		p.mu.Unlock()
 		return nil, err
 	}
-	done := w.done
-	if done == nil {
-		snap, err := w.lastSnap, w.lastErr
-		p.mu.Unlock()
-		return snap, err
-	}
+	r := w.refresh
+	snap := w.lastSnap
 	p.mu.Unlock()
-	p.signal()
+	if r == nil {
+		return snap, nil
+	}
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-p.done:
 		return nil, errors.New("GitHub scheduler stopped")
-	case <-done:
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		return w.lastSnap, w.lastErr
+	case <-r.done:
+		return r.snap, r.err
 	}
 }
 
@@ -351,11 +395,13 @@ func (p *Poller) nextDue() (*pr.Key, time.Duration) {
 	var next *watchedPR
 	var due time.Time
 	for _, w := range p.watches {
-		if !w.requested && len(w.subs) == 0 {
+		if w.refresh == nil && len(w.subs) == 0 {
 			continue
 		}
 		at := w.lastPolled.Add(p.cfg.MinPollInterval)
-		if w.requested {
+		if w.lastErr != nil {
+			at = w.lastPolled.Add(errorTTL)
+		} else if w.refresh != nil {
 			at = w.lastPolled
 		}
 		if next == nil || at.Before(due) {
@@ -374,49 +420,33 @@ func (p *Poller) nextDue() (*pr.Key, time.Duration) {
 func (p *Poller) pollOne(ctx context.Context, key pr.Key) {
 	p.mu.Lock()
 	w := p.watches[key]
-	if w == nil || (!w.requested && len(w.subs) == 0) {
+	if w == nil || (w.refresh == nil && len(w.subs) == 0) {
 		p.mu.Unlock()
 		return
 	}
 	cache := w.cache
-	prev := w.lastSnap
-	full := len(w.subs) > 0 || w.full
-	if _, ok := p.cfg.Fetcher.(interface {
+	status, canFetchStatus := p.cfg.Fetcher.(interface {
 		FetchStatus(context.Context, pr.Key, *api.ResponseCache) (*api.Snapshot, time.Duration, error)
-	}); !ok {
-		full = true
-	}
+	})
+	full := len(w.subs) > 0 || !canFetchStatus || (w.refresh != nil && w.refresh.full)
 	w.fetching = true
-	w.fetchingFull = full
-	w.full = false
 	p.mu.Unlock()
 
 	fetchCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	var snap *api.Snapshot
 	var retryAfter time.Duration
 	var err error
-	if f, ok := p.cfg.Fetcher.(interface {
-		FetchStatus(context.Context, pr.Key, *api.ResponseCache) (*api.Snapshot, time.Duration, error)
-	}); ok && !full {
-		snap, retryAfter, err = f.FetchStatus(fetchCtx, key, cache)
-	} else {
+	if full {
 		snap, retryAfter, err = p.cfg.Fetcher.FetchPR(fetchCtx, key, cache)
+	} else {
+		snap, retryAfter, err = status.FetchStatus(fetchCtx, key, cache)
 	}
 	cancel()
 
-	notifyMerged, onMerged := p.applyPollResult(key, prev, full, snap, retryAfter, err)
-	if notifyMerged && onMerged != nil && p.ctx.Err() == nil {
-		p.callbacks.Add(1)
-		go func() {
-			defer p.callbacks.Done()
-			mergeCtx, cancel := context.WithTimeout(p.ctx, 15*time.Second)
-			defer cancel()
-			onMerged(mergeCtx, key)
-		}()
-	}
+	p.applyPollResult(key, full, snap, retryAfter, err)
 }
 
-func (p *Poller) applyPollResult(key pr.Key, prev *api.Snapshot, full bool, snap *api.Snapshot, retryAfter time.Duration, err error) (bool, func(context.Context, pr.Key)) {
+func (p *Poller) applyPollResult(key pr.Key, full bool, snap *api.Snapshot, retryAfter time.Duration, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -425,103 +455,49 @@ func (p *Poller) applyPollResult(key pr.Key, prev *api.Snapshot, full bool, snap
 	}
 	w := p.watches[key]
 	if w == nil {
-		return false, nil
+		return
 	}
 	w.fetching = false
-	w.fetchingFull = false
 	w.lastPolled = time.Now()
-	w.statusAt = time.Now()
-	w.lastErr = err
-	if full {
-		w.fullAt = w.statusAt
+	if err == nil && snap == nil {
+		err = errors.New("GitHub fetch returned no snapshot")
 	}
-	if full || !w.full || err != nil {
-		if w.done != nil {
-			close(w.done)
-			w.done = nil
+	w.lastErr = err
+	prev := w.lastSnap
+	if err == nil {
+		w.updateSnapshot(snap, full)
+	}
+	if r := w.refresh; r != nil && (err != nil || full || !r.full) {
+		r.err = err
+		if err == nil {
+			r.snap = w.lastSnap
 		}
-		w.requested = false
+		close(r.done)
+		w.refresh = nil
+		p.pending--
 	}
 	if err != nil {
-		// Failure cooldown applies to follows as well as demand.
-		w.lastPolled = time.Now().Add(errorTTL - p.cfg.MinPollInterval)
-		slog.Warn("GitHub poller error", "pr", key.String(), "error", err)
-		return false, nil
+		p.cfg.Logger.Warn("GitHub poller error", "pr", key.String(), "error", err)
+		return
 	}
-	if snap == nil {
-		return false, nil
-	}
-	ciFetched := !snap.Missing.CI
-	if prev != nil {
-		inheritMissing(snap, prev)
-	}
-
-	if !full && prev != nil {
-		copy := *prev
-		copy.State, copy.Merged, copy.Draft = snap.State, snap.Merged, snap.Draft
-		snap = &copy
-	}
-	w.lastSnap = snap
-	prevKnownMergeable := w.lastKnownMergeableState
-	if isKnownMergeableState(snap.MergeableState) {
-		w.lastKnownMergeableState = snap.MergeableState
-	}
-	notifyMerged := false
-	var onMerged func(context.Context, pr.Key)
-	if snap.Merged && !w.mergedNotified && p.onPRMerged != nil {
+	if onMerged := p.onPRMerged; snap.Merged && !w.mergedNotified && onMerged != nil {
 		w.mergedNotified = true
-		notifyMerged = true
-		onMerged = p.onPRMerged
+		p.enqueueLocked(func(ctx context.Context) { onMerged(ctx, key) })
 	}
-	if !full || len(w.subs) == 0 {
-		return notifyMerged, onMerged
+	if len(w.subs) == 0 {
+		return
 	}
-
-	prev = w.eventSnap
-	w.eventSnap = snap
-	if prev == nil {
-		// Baseline snapshot captured. If the PR is ALREADY merged/closed when subscribed,
-		// emit immediately so "ping me when PR #X is merged" doesn't hang forever.
-		if snap.Merged || snap.State == "closed" {
-			p.fanOutLocked(w, EventPRState, map[string]any{
-				"owner":     key.Owner,
-				"repo":      key.Repo,
-				"pr_number": key.Number,
-				"pr_url":    snap.HTMLURL,
-				"state":     snap.State,
-				"merged":    snap.Merged,
-				"draft":     snap.Draft,
-				"title":     snap.Title,
-			})
+	p.reportStateLocked(w, prev, maps.Values(w.subs))
+	if full {
+		if w.eventSnap != nil {
+			p.diffLocked(w, w.eventSnap, !snap.Missing.CI)
 		}
-		return notifyMerged, onMerged
+		w.eventSnap = w.lastSnap
 	}
+}
 
-	// Diff previous vs current snapshot and emit only meaningful PR state transitions:
-	// open/closed, merged, draft toggled, or entering a merge conflict ("dirty") from a known non-dirty state.
-	// Use the last known non-unknown mergeable state so transient GitHub "unknown"
-	// recomputations never trigger spurious state-change events.
-	conflictIntroduced := snap.MergeableState == "dirty" &&
-		prevKnownMergeable != "" &&
-		prevKnownMergeable != "dirty"
-	if snap.State != prev.State || snap.Merged != prev.Merged || snap.Draft != prev.Draft || conflictIntroduced {
-		stateMergeable := snap.MergeableState
-		if !isKnownMergeableState(stateMergeable) && prevKnownMergeable != "" {
-			stateMergeable = prevKnownMergeable
-		}
-		p.fanOutLocked(w, EventPRState, map[string]any{
-			"owner":           key.Owner,
-			"repo":            key.Repo,
-			"pr_number":       key.Number,
-			"pr_url":          snap.HTMLURL,
-			"state":           snap.State,
-			"merged":          snap.Merged,
-			"draft":           snap.Draft,
-			"mergeable_state": stateMergeable,
-			"title":           snap.Title,
-		})
-	}
-
+func (p *Poller) diffLocked(w *watchedPR, prev *api.Snapshot, ciFetched bool) {
+	key, snap := w.key, w.lastSnap
 	if hasMergeStatus(snap) && hasMergeStatus(prev) &&
 		(snap.MergeableState != prev.MergeableState || !boolPtrEqual(snap.Mergeable, prev.Mergeable)) {
 		p.fanOutLocked(w, EventPRMergeStatus, map[string]any{
@@ -621,7 +597,6 @@ func (p *Poller) applyPollResult(key pr.Key, prev *api.Snapshot, full bool, snap
 			})
 		}
 	}
-	return notifyMerged, onMerged
 }
 
 func isKnownMergeableState(state string) bool {
@@ -647,11 +622,21 @@ func boolPtrAny(b *bool) any {
 }
 
 func (p *Poller) fanOutLocked(w *watchedPR, eventName string, data map[string]any) {
+	var targets []*subscriber
+	for _, sub := range w.subs {
+		if sub.eventName == eventName {
+			targets = append(targets, sub)
+		}
+	}
+	p.publishLocked(w, eventName, data, targets)
+}
+
+func (p *Poller) publishLocked(w *watchedPR, eventName string, data map[string]any, targets []*subscriber) []*subscriber {
 	now := time.Now().UTC()
 	clean, err := normalizedEventData(data)
 	if err != nil {
 		// Never lose an actionable finding if content conversion fails.
-		slog.Warn("GitHub event content normalization failed", "event", eventName, "error", err)
+		p.cfg.Logger.Warn("GitHub event content normalization failed", "event", eventName, "error", err)
 		clean = data
 	}
 	ev := mcpevents.Event{
@@ -660,18 +645,15 @@ func (p *Poller) fanOutLocked(w *watchedPR, eventName string, data map[string]an
 		Timestamp: now,
 		Data:      clean,
 	}
-	delivered := 0
-	for _, sub := range w.subs {
-		if sub.eventName != eventName {
-			continue
-		}
+	delivered := targets[:0]
+	for _, sub := range targets {
 		select {
 		case sub.ch <- ev:
 			sub.delivered++
 			sub.lastEventAt = now
-			delivered++
+			delivered = append(delivered, sub)
 		default:
-			slog.Warn("Dropping GitHub MCP event for slow subscriber", "sub", sub.id, "event", eventName)
+			p.cfg.Logger.Warn("Dropping GitHub MCP event for slow subscriber", "sub", sub.id, "event", eventName)
 		}
 	}
 	p.history.Record(mcpevents.EventLogEntry{
@@ -679,7 +661,8 @@ func (p *Poller) fanOutLocked(w *watchedPR, eventName string, data map[string]an
 		EventName: eventName,
 		Target:    w.key.String(),
 		Timestamp: now,
-		Delivered: delivered,
+		Delivered: len(delivered),
 		Data:      data,
 	})
+	return delivered
 }

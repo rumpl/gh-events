@@ -9,8 +9,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/rumpl/gh-events/internal/github/api"
-	"github.com/rumpl/gh-events/internal/github/pr"
+	"github.com/rumpl/gh-events/github/api"
+	"github.com/rumpl/gh-events/github/pr"
 )
 
 type statusFetcher struct {
@@ -42,8 +42,12 @@ func TestSharedStatusDemandAndFollow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := &statusFetcher{
 			snap: api.Snapshot{
-				State: "open",
-				Draft: true,
+				State:          "open",
+				Draft:          true,
+				Title:          "Add configuration",
+				CreatedAt:      "2026-01-02T03:04:05Z",
+				MergeableState: "dirty",
+				MergeQueue:     &api.MergeQueue{Queued: true, Position: 3},
 			},
 		}
 		p := New(t.Context(), Config{
@@ -55,7 +59,7 @@ func TestSharedStatusDemandAndFollow(t *testing.T) {
 		defer p.Close()
 		key := pr.Key{
 			Owner:  "Docker",
-			Repo:   "Sluck",
+			Repo:   "Go-Chat",
 			Number: 7,
 		}
 		require.Equal(t, "loading", p.Statuses([]pr.Key{
@@ -67,10 +71,14 @@ func TestSharedStatusDemandAndFollow(t *testing.T) {
 		}
 		wg.Wait()
 		require.Equal(t, 1, f.calls)
-		require.Equal(t, "draft", p.Statuses([]pr.Key{
-			key,
-		})[0].State)
-		_, unsub, err := p.Subscribe(EventPRState, key, nil)
+		require.Equal(t, Status{
+			URL: "https://github.com/docker/go-chat/pull/7", State: "draft",
+			Title: "Add configuration", OpenedAt: "2026-01-02T03:04:05Z",
+			Conflicts: true, MergeQueue: true, MergeQueuePosition: 3,
+		}, p.Statuses([]pr.Key{key})[0])
+		streamCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		_, unsub, err := p.Subscribe(streamCtx, EventPRState, key, nil)
 		require.NoError(t, err)
 		defer unsub()
 		synctest.Wait()
@@ -87,6 +95,9 @@ func TestSharedStatusDemandAndFollow(t *testing.T) {
 			key,
 		})[0].State)
 		require.Equal(t, 1, f.peak)
+		cancel()
+		synctest.Wait()
+		require.Empty(t, p.ListSubscriptions())
 	})
 }
 
@@ -118,9 +129,7 @@ func TestStatusCacheLifetimeAndQueueBound(t *testing.T) {
 		})[0].State)
 		require.Equal(t, 1, f.calls)
 		time.Sleep(statusTTL)
-		p.Statuses([]pr.Key{
-			key,
-		})
+		require.Equal(t, "open", p.Statuses([]pr.Key{key})[0].State)
 		time.Sleep(2 * time.Second)
 		synctest.Wait()
 		require.Equal(t, 2, f.calls)

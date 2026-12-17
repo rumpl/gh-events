@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/rumpl/gh-events/internal/github/pr"
+	"github.com/rumpl/gh-events/github/pr"
 )
 
 // fakeGitHub serves one pull request and answers conditional requests with
@@ -54,9 +54,10 @@ func (g *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			head["ref"] = g.headRef
 		}
 		prPayload := map[string]any{
-			"number": 7,
-			"state":  "open",
-			"head":   head,
+			"number":     7,
+			"created_at": "2026-01-02T03:04:05Z",
+			"state":      "open",
+			"head":       head,
 		}
 		if g.mergeable != nil {
 			prPayload["mergeable"] = *g.mergeable
@@ -125,10 +126,10 @@ func newTestClient(t *testing.T, gh *fakeGitHub) *Client {
 	t.Helper()
 	srv := httptest.NewServer(gh)
 	t.Cleanup(srv.Close)
-	return &Client{
-		baseURL: srv.URL,
-		client:  srv.Client(),
-	}
+	return NewClient(t.Context(), Config{
+		BaseURL:    srv.URL,
+		HTTPClient: srv.Client(),
+	})
 }
 
 var testPR = pr.Key{
@@ -306,4 +307,34 @@ func TestFetchPRIssueCommentPaginationBoundaries(t *testing.T) {
 			assert.Equal(t, MissingParts{}, snap.Missing)
 		})
 	}
+}
+
+func TestAuthenticatedMergeQueue(t *testing.T) {
+	t.Parallel()
+	gh := &fakeGitHub{}
+	responses := make(chan string, 2)
+	responses <- `{"isInMergeQueue":true,"mergeQueueEntry":{"state":"QUEUED","position":3}}`
+	responses <- `{"isInMergeQueue":false,"timelineItems":{"nodes":[{"__typename":"RemovedFromMergeQueueEvent","reason":"Checks failed","actor":{"login":"bot"}}]}}`
+	close(responses)
+	mux := http.NewServeMux()
+	mux.Handle("/repos/", gh)
+	mux.HandleFunc("POST /graphql", func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "Bearer sample", r.Header.Get("Authorization"))
+		assert.Equal(t, "consumer", r.UserAgent())
+		var req struct{ Variables map[string]any }
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		assert.Equal(t, map[string]any{"owner": testPR.Owner, "repo": testPR.Repo, "number": float64(testPR.Number)}, req.Variables)
+		_, _ = fmt.Fprintf(w, `{"data":{"repository":{"pullRequest":%s}}}`, <-responses)
+	})
+	srv := httptest.NewTLSServer(mux)
+	defer srv.Close()
+	client := NewClient(t.Context(), Config{BaseURL: srv.URL, HTTPClient: srv.Client(), Token: "sample", UserAgent: "consumer"})
+	cache := NewResponseCache()
+	snap, _, err := client.FetchStatus(t.Context(), testPR, cache)
+	require.NoError(t, err)
+	assert.Equal(t, "2026-01-02T03:04:05Z", snap.CreatedAt)
+	assert.Equal(t, &MergeQueue{Queued: true, State: "QUEUED", Position: 3}, snap.MergeQueue)
+	snap, _, err = client.FetchPR(t.Context(), testPR, cache)
+	require.NoError(t, err)
+	assert.Equal(t, &MergeQueue{RemovalReason: "Checks failed", RemovedBy: "bot"}, snap.MergeQueue)
 }

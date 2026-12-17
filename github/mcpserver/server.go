@@ -5,10 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 
-	"github.com/rumpl/gh-events/internal/github/monitor"
-	"github.com/rumpl/gh-events/internal/github/pr"
-	"github.com/rumpl/gh-events/internal/mcpevents"
+	"github.com/rumpl/gh-events/github/monitor"
+	"github.com/rumpl/gh-events/github/pr"
+	"github.com/rumpl/gh-events/mcpevents"
 )
 
 // Name is the MCP server name reported during initialization.
@@ -19,7 +20,8 @@ const Name = "gh-events"
 type Server struct {
 	*mcpevents.Server
 
-	monitor *monitor.Poller
+	monitor          *monitor.Poller
+	subscribeOptions func(context.Context, string, pr.Key) (monitor.SubscribeOptions, error)
 }
 
 // Listen reserves addr without serving; see Start. If addr is empty, an
@@ -45,7 +47,7 @@ func ServeStdio(ctx context.Context, m *monitor.Poller, r io.Reader, w io.Writer
 	return mcpevents.ServeStdio(ctx, Name, s, r, w)
 }
 
-// Events, Tools and Subscribe implement mcpevents.Source.
+func (s *Server) Logger() *slog.Logger { return s.monitor.Logger() }
 
 func (*Server) Events() []mcpevents.EventDescriptor {
 	schema := prInputSchema()
@@ -82,7 +84,7 @@ func (*Server) Events() []mcpevents.EventDescriptor {
 		},
 		{
 			Name:        monitor.EventPRState,
-			Description: "Push event fired when a GitHub PR is merged, closed, reopened, or hits merge conflicts.",
+			Description: "Reports merges (merged_via_queue when observed), closure, reopening and draft changes. Reports existing and changing conflicts (merge_conflicts) and queue membership (merge_queue) with a summary, not position changes.",
 			InputSchema: schema,
 		},
 	}
@@ -92,7 +94,7 @@ func (s *Server) Tools() []mcpevents.Tool {
 	return []mcpevents.Tool{
 		{
 			Name:        "github_pr_status",
-			Description: "Fetch the current state, mergeability, CI check runs, reviews, review comments, and conversation comments for a GitHub pull request.",
+			Description: "Fetch PR state, opening time, mergeability, conflicts, merge queue, CI checks, reviews and comments.",
 			InputSchema: prInputSchema(),
 			Call: func(ctx context.Context, arguments map[string]any) (string, error) {
 				key, err := pr.FromArguments(arguments)
@@ -114,13 +116,29 @@ func (s *Server) Tools() []mcpevents.Tool {
 	}
 }
 
-func (s *Server) Subscribe(eventName string, arguments map[string]any) (<-chan mcpevents.Event, func(), error) {
+// SetSubscribeOptions installs a host-only resolver before Start. It receives
+// the stream guard's context and the validated PR key. An error rejects the
+// subscription; the error message is visible to the client.
+func (s *Server) SetSubscribeOptions(resolve func(context.Context, string, pr.Key) (monitor.SubscribeOptions, error)) {
+	s.subscribeOptions = resolve
+}
+
+func (s *Server) Subscribe(ctx context.Context, eventName string, arguments map[string]any) (<-chan mcpevents.Event, func(), error) {
 	key, err := pr.FromArguments(arguments)
 	if err != nil {
 		return nil, nil, err
 	}
-	return s.monitor.Subscribe(eventName, key, arguments)
+	var options monitor.SubscribeOptions
+	if s.subscribeOptions != nil {
+		options, err = s.subscribeOptions(ctx, eventName, key)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return s.monitor.SubscribeWithOptions(ctx, eventName, key, arguments, options)
 }
+
+func (*Server) SourceName() string { return Name }
 
 func (s *Server) ListLiveSubscriptions() []mcpevents.SubscriptionSnapshot {
 	return s.monitor.ListSubscriptions()

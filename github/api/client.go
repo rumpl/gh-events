@@ -1,6 +1,8 @@
+// Package api reads pull request snapshots from GitHub REST and GraphQL.
 package api
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -15,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/rumpl/gh-events/internal/github/pr"
+	"github.com/rumpl/gh-events/github/pr"
 )
 
 const (
@@ -80,26 +82,37 @@ func (c *ResponseCache) store(path, etag string, body []byte) {
 	}
 }
 
-// Client queries the GitHub REST API with ETag caching and rate-limit awareness.
-type Client struct {
-	baseURL     string
-	token       string
-	client      *http.Client
-	nextRequest time.Time
-	spacing     time.Duration
+// Config sets the API endpoint, credentials and request policy.
+type Config struct {
+	Token          string
+	BaseURL        string        // defaults to https://api.github.com
+	HTTPClient     *http.Client  // nil uses a client with a 20s timeout
+	UserAgent      string        // defaults to gh-events-mcp
+	Logger         *slog.Logger  // nil uses slog.Default()
+	RequestSpacing time.Duration // minimum delay between request starts
 }
 
-// NewClient resolves credentials once (GITHUB_TOKEN, GH_TOKEN, then `gh auth
-// token`). spacing is the minimum delay between any two requests.
-func NewClient(ctx context.Context, spacing time.Duration) *Client {
-	return &Client{
-		baseURL: "https://api.github.com",
-		token:   resolveGitHubToken(ctx),
-		spacing: spacing,
-		client: &http.Client{
-			Timeout: 20 * time.Second,
-		},
+// Client shares rate-limit and pacing state across requests. Use it serially.
+type Client struct {
+	cfg         Config
+	nextRequest time.Time
+}
+
+// NewClient resolves an empty token once for api.github.com, using GITHUB_TOKEN,
+// GH_TOKEN, then `gh auth token`. Other endpoints skip automatic token lookup.
+func NewClient(ctx context.Context, cfg Config) *Client {
+	const githubURL = "https://api.github.com"
+	cfg.BaseURL = strings.TrimRight(cmp.Or(cfg.BaseURL, githubURL), "/")
+	cfg.Token = strings.TrimSpace(cfg.Token)
+	if cfg.Token == "" && cfg.BaseURL == githubURL {
+		cfg.Token = resolveGitHubToken(ctx)
 	}
+	if cfg.HTTPClient == nil {
+		cfg.HTTPClient = &http.Client{Timeout: 20 * time.Second}
+	}
+	cfg.UserAgent = cmp.Or(cfg.UserAgent, "gh-events-mcp")
+	cfg.Logger = cmp.Or(cfg.Logger, slog.Default())
+	return &Client{cfg: cfg}
 }
 
 func resolveGitHubToken(ctx context.Context) string {
@@ -122,6 +135,11 @@ func resolveGitHubToken(ctx context.Context) string {
 // get returns the body of a GitHub resource, revalidating the cached copy when
 // there is one. retryAfter is reported even when the request fails.
 func (f *Client) get(ctx context.Context, path string, cache *ResponseCache) (body []byte, retryAfter time.Duration, err error) {
+	return f.do(ctx, http.MethodGet, path, nil, cache)
+}
+
+// REST and GraphQL share request pacing and backoff.
+func (f *Client) do(ctx context.Context, method, path string, payload []byte, cache *ResponseCache) (body []byte, retryAfter time.Duration, err error) {
 	if wait := time.Until(f.nextRequest); wait > 0 {
 		timer := time.NewTimer(wait)
 		defer timer.Stop()
@@ -131,22 +149,25 @@ func (f *Client) get(ctx context.Context, path string, cache *ResponseCache) (bo
 		case <-timer.C:
 		}
 	}
-	f.nextRequest = time.Now().Add(f.spacing)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.baseURL+path, nil)
+	f.nextRequest = time.Now().Add(f.cfg.RequestSpacing)
+	req, err := http.NewRequestWithContext(ctx, method, f.cfg.BaseURL+path, bytes.NewReader(payload))
 	if err != nil {
 		return nil, 0, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "gh-events-mcp")
-	if f.token != "" {
-		req.Header.Set("Authorization", "Bearer "+f.token)
+	req.Header.Set("User-Agent", f.cfg.UserAgent)
+	if f.cfg.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+f.cfg.Token)
+	}
+	if method == http.MethodPost {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	cached, hasCached := cache.lookup(path)
 	if hasCached {
 		req.Header.Set("If-None-Match", cached.etag)
 	}
 
-	resp, err := f.client.Do(req)
+	resp, err := f.cfg.HTTPClient.Do(req)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -199,17 +220,14 @@ func (f *Client) getList(ctx context.Context, path string, cache *ResponseCache,
 	}
 }
 
-// FetchPR reads the PR, then its check runs, reviews, inline review comments,
-// and general PR conversation comments. The PR itself is required. The other
-// parts are best-effort and always fetched, whether or not the PR object
-// changed: CI finishing or a new comment does not necessarily modify it. A part
-// that cannot be read is flagged in Snapshot.Missing instead of being reported
-// as empty.
+// FetchPR reads the PR and its queue, checks, reviews and comments, even
+// when the PR itself is unchanged. Only the PR is required. Missing flags
+// unavailable REST lists; a nil MergeQueue means unknown.
 func (f *Client) FetchPR(ctx context.Context, key pr.Key, cache *ResponseCache) (*Snapshot, time.Duration, error) {
 	return f.fetch(ctx, key, cache, true)
 }
 
-// FetchStatus reads only the PR resource, sharing its conditional cache with follows.
+// FetchStatus reads the PR and its merge queue without fetching checks or discussions.
 func (f *Client) FetchStatus(ctx context.Context, key pr.Key, cache *ResponseCache) (*Snapshot, time.Duration, error) {
 	return f.fetch(ctx, key, cache, false)
 }
@@ -229,6 +247,7 @@ func (f *Client) fetch(ctx context.Context, key pr.Key, cache *ResponseCache, fu
 	var prResp struct {
 		Number         int    `json:"number"`
 		Title          string `json:"title"`
+		CreatedAt      string `json:"created_at"`
 		State          string `json:"state"`
 		Merged         bool   `json:"merged"`
 		Draft          bool   `json:"draft"`
@@ -247,6 +266,7 @@ func (f *Client) fetch(ctx context.Context, key pr.Key, cache *ResponseCache, fu
 	snap := &Snapshot{
 		Number:         prResp.Number,
 		Title:          prResp.Title,
+		CreatedAt:      prResp.CreatedAt,
 		State:          prResp.State,
 		Merged:         prResp.Merged,
 		Draft:          prResp.Draft,
@@ -256,6 +276,24 @@ func (f *Client) fetch(ctx context.Context, key pr.Key, cache *ResponseCache, fu
 		HeadSHA:        prResp.Head.SHA,
 		HeadRef:        prResp.Head.Ref,
 		CIStatus:       "pending",
+	}
+
+	// part records the outcome of one best-effort fetch and reports whether it failed.
+	part := func(name string, partRetry time.Duration, err error) bool {
+		retryAfter = max(retryAfter, partRetry)
+		if err != nil {
+			f.cfg.Logger.DebugContext(ctx, "GitHub PR snapshot is missing a part", "pr", key.String(), "part", name, "error", err)
+		}
+		return err != nil
+	}
+
+	if snap.State == "open" && !snap.Merged {
+		snap.Conflicts = snap.MergeableState == "dirty"
+		if retryAfter == 0 && f.cfg.Token != "" {
+			queue, retry, err := f.fetchMergeQueue(ctx, key)
+			part("merge queue", retry, err)
+			snap.MergeQueue = queue
+		}
 	}
 
 	if !full || retryAfter > 0 {
@@ -268,15 +306,6 @@ func (f *Client) fetch(ctx context.Context, key pr.Key, cache *ResponseCache, fu
 			}
 		}
 		return snap, retryAfter, nil
-	}
-
-	// part records the outcome of one best-effort fetch and reports whether it failed.
-	part := func(name string, partRetry time.Duration, err error) bool {
-		retryAfter = max(retryAfter, partRetry)
-		if err != nil {
-			slog.DebugContext(ctx, "GitHub PR snapshot is missing a part", "pr", key.String(), "part", name, "error", err)
-		}
-		return err != nil
 	}
 
 	if snap.HeadSHA != "" {

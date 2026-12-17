@@ -1,9 +1,12 @@
+// Package mcpevents serves MCP tools and SEP-3415 event streams over HTTP and stdio.
 package mcpevents
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"slices"
 	"time"
 )
@@ -44,15 +47,16 @@ type Tool struct {
 }
 
 // Source is what a Server exposes: the events it can push and, optionally, tools.
+// Sources can supply a transport logger by implementing Logger() *slog.Logger.
 type Source interface {
 	// Events lists the event types clients may subscribe to.
 	Events() []EventDescriptor
 	// Tools lists the regular MCP tools served next to the events.
 	Tools() []Tool
 	// Subscribe opens a stream of eventName events for the given arguments.
-	// The stream ends when the returned channel is closed or when the client
-	// goes away, after which unsubscribe is called.
-	Subscribe(eventName string, arguments map[string]any) (events <-chan Event, unsubscribe func(), err error)
+	// ctx is the stream context, including values from the HTTP stream guard.
+	// Both transports call unsubscribe when the stream ends.
+	Subscribe(ctx context.Context, eventName string, arguments map[string]any) (events <-chan Event, unsubscribe func(), err error)
 }
 
 type rpcRequest struct {
@@ -77,6 +81,15 @@ type callParams struct {
 type protocol struct {
 	name   string
 	source Source
+	logger *slog.Logger
+}
+
+func newProtocol(name string, source Source) protocol {
+	var logger *slog.Logger
+	if s, ok := source.(interface{ Logger() *slog.Logger }); ok {
+		logger = s.Logger()
+	}
+	return protocol{name: name, source: source, logger: cmp.Or(logger, slog.Default())}
 }
 
 func (p protocol) capabilities() map[string]any {

@@ -3,6 +3,7 @@ package mcpevents
 import (
 	"bytes"
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -13,13 +14,47 @@ import (
 )
 
 type stubSource struct {
-	tools []Tool
+	events       []EventDescriptor
+	tools        []Tool
+	ch           chan Event
+	subscribed   chan context.Context
+	unsubscribed chan struct{}
 }
 
-func (s *stubSource) Events() []EventDescriptor { return nil }
+func (s *stubSource) Events() []EventDescriptor { return s.events }
 func (s *stubSource) Tools() []Tool             { return s.tools }
-func (s *stubSource) Subscribe(string, map[string]any) (<-chan Event, func(), error) {
-	return nil, func() {}, nil
+func (s *stubSource) Subscribe(ctx context.Context, _ string, _ map[string]any) (<-chan Event, func(), error) {
+	s.subscribed <- ctx
+	return s.ch, func() { close(s.unsubscribed) }, nil
+}
+
+func TestHTTPGuardContext(t *testing.T) {
+	src := &stubSource{
+		events:       []EventDescriptor{{Name: "test.event"}},
+		subscribed:   make(chan context.Context, 1),
+		unsubscribed: make(chan struct{}),
+	}
+	srv, err := Listen("", "test-events", src)
+	require.NoError(t, err)
+	defer func() { _ = srv.Close(t.Context()) }()
+
+	type key struct{}
+	srv.SetStreamGuard(func(r *http.Request, _ string, _ map[string]any) (context.Context, func(), func(), error) {
+		ctx, cancel := context.WithCancel(context.WithValue(r.Context(), key{}, "guard"))
+		return ctx, cancel, cancel, nil
+	})
+	require.NoError(t, srv.Start())
+	client := &http.Client{Timeout: 5 * time.Second}
+	body := bytes.NewBufferString(`{"jsonrpc":"2.0","id":1,"method":"events/stream","params":{"name":"test.event"}}`)
+	resp, err := client.Post(srv.URL(), "application/json", body)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	data, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Contains(t, string(data), "notifications/events/active")
+	streamCtx := <-src.subscribed
+	require.Equal(t, "guard", streamCtx.Value(key{}))
+	require.ErrorIs(t, streamCtx.Err(), context.Canceled)
 }
 
 func TestServerCloseForcesLingeringSocket(t *testing.T) {

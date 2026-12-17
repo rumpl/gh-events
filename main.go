@@ -12,21 +12,23 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/rumpl/gh-events/internal/github/mcpserver"
-	"github.com/rumpl/gh-events/internal/github/monitor"
+	"github.com/rumpl/gh-events/github/mcpserver"
+	"github.com/rumpl/gh-events/github/monitor"
 )
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	err := run(ctx)
+	var level slog.LevelVar
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: &level}))
+	err := run(ctx, logger, &level)
 	stop()
 	if err != nil {
-		slog.Error("gh-events exited with error", "error", err)
+		logger.Error("gh-events exited with error", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context) error {
+func run(ctx context.Context, logger *slog.Logger, logLevelVar *slog.LevelVar) error {
 	stdio := flag.Bool("stdio", envBoolOrDefault("GH_EVENTS_STDIO", false), "serve MCP over stdio instead of Streamable HTTP")
 	addr := flag.String("addr", envOrDefault("GH_EVENTS_ADDR", "127.0.0.1:8080"), "HTTP listen address (ignored with -stdio; use 127.0.0.1:0 for an ephemeral port)")
 	pollInterval := flag.Duration("poll-interval", envDurationOrDefault("GH_EVENTS_POLL_INTERVAL", 30*time.Second), "minimum interval between polls of the same PR")
@@ -38,9 +40,10 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("invalid -log-level: %w", err)
 	}
-	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
+	logLevelVar.Set(level)
 
 	poller := monitor.New(ctx, monitor.Config{
+		Logger:          logger,
 		MinPollInterval: *pollInterval,
 		RequestSpacing:  *requestSpacing,
 	})
@@ -48,7 +51,7 @@ func run(ctx context.Context) error {
 	if *stdio {
 		poller.Start()
 		defer poller.Close()
-		slog.Info("gh-events MCP server running on stdio", "poll_interval", *pollInterval, "request_spacing", *requestSpacing)
+		logger.Info("gh-events MCP server running on stdio", "poll_interval", *pollInterval, "request_spacing", *requestSpacing)
 		return mcpserver.ServeStdio(ctx, poller, os.Stdin, os.Stdout)
 	}
 
@@ -61,11 +64,11 @@ func run(ctx context.Context) error {
 	}
 	poller.Start()
 
-	slog.Info("gh-events MCP server listening", "url", srv.URL(), "poll_interval", *pollInterval, "request_spacing", *requestSpacing)
+	logger.Info("gh-events MCP server listening", "url", srv.URL(), "poll_interval", *pollInterval, "request_spacing", *requestSpacing)
 
 	select {
 	case <-ctx.Done():
-		slog.Info("shutting down")
+		logger.Info("shutting down")
 	case err := <-srv.Errors():
 		poller.Close()
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
