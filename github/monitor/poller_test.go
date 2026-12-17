@@ -305,6 +305,49 @@ func mustSubscribe(t *testing.T, p *monitor.Poller, event string, key pr.Key) (<
 	return ch, unsub
 }
 
+func TestPollerReportsCIResults(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		key := pr.Key{Owner: "docker", Repo: "go-chat", Number: 89}
+		build := api.CheckRun{Name: "build", Status: "queued"}
+		lint := api.CheckRun{Name: "lint", Status: "queued", HTMLURL: "https://github.com/docker/go-chat/actions/runs/12"}
+		snapshot := func() *api.Snapshot {
+			return &api.Snapshot{HeadSHA: "abc123", CheckRuns: []api.CheckRun{build, lint}}
+		}
+		fetcher := newFakeFetcher(snapshot())
+		p := monitor.New(t.Context(), monitor.Config{Fetcher: fetcher})
+		defer p.Close()
+		events, stop := mustSubscribe(t, p, monitor.EventPRCIResult, key)
+		defer stop()
+		p.Start()
+		fetcher.waitForFetch(t)
+		poll := func() {
+			fetcher.SetSnapshot(snapshot())
+			fetcher.waitForFetch(t)
+			synctest.Wait()
+		}
+
+		build.Status = "in_progress"
+		poll()
+		assert.Empty(t, events)
+
+		lint.Status, lint.Conclusion = "completed", "failure"
+		poll()
+		require.Len(t, events, 1)
+		early := (<-events).Data
+		assert.Equal(t, "failing", early["phase"])
+		assert.Equal(t, monitor.CICounts{Total: 2, Failed: 1, Pending: 1}, early["counts"])
+		assert.Equal(t, []monitor.FailedCheck{{Name: "lint", Conclusion: "failure", HTMLURL: lint.HTMLURL}}, early["failed_checks"])
+
+		build.Status, build.Conclusion = "completed", "success"
+		poll()
+		require.Len(t, events, 1)
+		done := (<-events).Data
+		assert.Equal(t, "completed", done["phase"])
+		assert.Equal(t, "failure", done["result"])
+		assert.Equal(t, monitor.CICounts{Total: 2, Passed: 1, Failed: 1}, done["counts"])
+	})
+}
+
 func TestPollerFollowsCheckExecutionTransitions(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

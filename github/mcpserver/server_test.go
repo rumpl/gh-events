@@ -210,13 +210,14 @@ func TestGitHubEventsMCPServerEndToEnd(t *testing.T) {
 	// 2. events/list
 	eventsResp := rpcCall(t, ctx, srv.URL(), 2, "events/list", nil)
 	eventsList := eventsResp["result"].(map[string]any)["events"].([]any)
-	require.Len(t, eventsList, 7)
+	require.Len(t, eventsList, 8)
 	advertised := make([]string, 0, len(eventsList))
 	for _, raw := range eventsList {
 		advertised = append(advertised, raw.(map[string]any)["name"].(string))
 	}
 	assert.ElementsMatch(t, []string{
 		monitor.EventPRCIStatus,
+		monitor.EventPRCIResult,
 		monitor.EventPRReviewComment,
 		monitor.EventPRComment,
 		monitor.EventPRReview,

@@ -21,6 +21,7 @@ import (
 
 const (
 	EventPRCIStatus      = "github.pr.ci_status"
+	EventPRCIResult      = "github.pr.ci_result"
 	EventPRReviewComment = "github.pr.review_comment"
 	EventPRComment       = "github.pr.comment"
 	EventPRReview        = "github.pr.review"
@@ -90,6 +91,7 @@ type watchedPR struct {
 	lastErr        error
 	lastFull       bool
 	eventSnap      *api.Snapshot
+	ci             ciRun
 	queueKnown     bool
 	lastUsed       uint64
 	fetching       bool
@@ -463,6 +465,7 @@ func (p *Poller) applyPollResult(key pr.Key, full bool, snap *api.Snapshot, retr
 		err = errors.New("GitHub fetch returned no snapshot")
 	}
 	w.lastErr = err
+	ciFetched := err == nil && full && !snap.Missing.CI
 	prev := w.lastSnap
 	if err == nil {
 		w.updateSnapshot(snap, full)
@@ -490,7 +493,10 @@ func (p *Poller) applyPollResult(key pr.Key, full bool, snap *api.Snapshot, retr
 	p.reportStateLocked(w, prev, maps.Values(w.subs))
 	if full {
 		if w.eventSnap != nil {
-			p.diffLocked(w, w.eventSnap, !snap.Missing.CI)
+			p.diffLocked(w, w.eventSnap, ciFetched)
+		}
+		if ciFetched && snap.HeadSHA != "" {
+			p.reportCIResultLocked(w, snap.CheckRuns)
 		}
 		w.eventSnap = w.lastSnap
 	}
